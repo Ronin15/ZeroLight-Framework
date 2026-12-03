@@ -1739,24 +1739,30 @@ fn deriveChunkJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
     const chunk_div = simd.splatInt4(chunk_size);
 
     var i = range.start;
-    const count = range.end - range.start;
-    const vend = range.start + simd.vectorizedEnd(count);
-    while (i < vend) : (i += simd.lane_count) {
-        // Dense contiguous SoA: load four positions, worldPosToCell4 (floor +
-        // clamp, matching math.worldPosToCell), then truncating cell/chunk divide.
-        const px = simd.loadFloat4(job.position_x[i..]);
-        const py = simd.loadFloat4(job.position_y[i..]);
+    while (i < range.end) {
+        const count = @min(simd.lane_count, range.end - i);
+        // worldPosToCell4 (floor + clamp, matching math.worldPosToCell), then
+        // truncating cell/chunk divide. The short tail is this same kernel.
+        const px = simd.loadFloat4Lanes(job.position_x[i..], count);
+        const py = simd.loadFloat4Lanes(job.position_y[i..], count);
         const tx = simd.worldPosToCell4(px, grid.tile_size, grid.width);
         const ty = simd.worldPosToCell4(py, grid.tile_size, grid.height);
-        const cx = simd.toIntArray(simd.divInt4(tx, chunk_div));
-        const cy = simd.toIntArray(simd.divInt4(ty, chunk_div));
-        inline for (0..simd.lane_count) |lane| {
-            recordChunkChange(job, range, i + lane, cx[lane], cy[lane]);
+        const cx = simd.divInt4(tx, chunk_div);
+        const cy = simd.divInt4(ty, chunk_div);
+        const old_x = simd.loadInt4Lanes(job.chunk_x[i..], count);
+        const old_y = simd.loadInt4Lanes(job.chunk_y[i..], count);
+        const next_x = simd.toIntArray(cx);
+        const next_y = simd.toIntArray(cy);
+        // The compact reads the column chunk before the lane store.
+        var changed = simd.lanesBelow(count) & ~simd.maskBits(simd.equalInt4(old_x, cx) & simd.equalInt4(old_y, cy));
+        while (changed != 0) {
+            const lane: usize = @ctz(changed);
+            changed &= changed - 1;
+            recordChunkChange(job, range, i + lane, next_x[lane], next_y[lane]);
         }
-    }
-    while (i < range.end) : (i += 1) {
-        const chunk = chunkCoordFor(grid, job.position_x[i], job.position_y[i]);
-        recordChunkChange(job, range, i, chunk.x, chunk.y);
+        simd.storeInt4Lanes(job.chunk_x[i..], cx, count);
+        simd.storeInt4Lanes(job.chunk_y[i..], cy, count);
+        i += count;
     }
 }
 
@@ -3212,7 +3218,7 @@ test "threaded deriveChunks matches serial across the range block and tail" {
     defer threads.deinit();
 
     const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 256, .height = 256 };
-    const count = scope_range_alignment_items * 8 + 3; // multi-range block + scalar tail
+    const count = scope_range_alignment_items * 8 + 3; // multi-range block + the last range's short tail
 
     var threaded_data = DataSystem.init(allocator);
     defer threaded_data.deinit();
