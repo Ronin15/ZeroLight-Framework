@@ -1890,8 +1890,8 @@ fn recordChunkChange(job: *DeriveChunksContext, range: ParallelRange, index: usi
 
 /// Writes a set_simulation_tier command into `out` for each non-pinned entity of
 /// `[start, end)` whose band differs from its current one. A null region writes
-/// `lowest`. The distance compare is lanes with a scalar tail equal to
-/// `lodDistance`/`tierForChunkDistance`. Returns the count.
+/// `lowest` and does not measure distance. Distance and class stay in one lane
+/// kernel through the short tail. Returns the count.
 fn scanTierPolicy(
     scope: ConstScopeColumnsSlice,
     region: ?ActiveRegion,
@@ -1921,7 +1921,7 @@ fn scanTierDistance(
     out: []StructuralCommand,
 ) usize {
     std.debug.assert(out.len >= end - start);
-    var count: usize = 0;
+    var written: usize = 0;
     const min_x = simd.splatInt4(region.min.x);
     const min_y = simd.splatInt4(region.min.y);
     const max_x = simd.splatInt4(region.max_exclusive.x - 1);
@@ -1932,51 +1932,53 @@ fn scanTierDistance(
     const cog = simd.splatInt4(@intCast(cognition_halo_chunks));
     const loco = simd.splatInt4(@intCast(locomotion_halo_chunks));
     const kin = simd.splatInt4(@intCast(kinematic_halo_chunks));
+    // Backing values: cognition 3, locomotion 2, kinematic 1, lowest 4.
+    const class_cognition = simd.splatInt4(@intCast(@backingInt(SimulationTier.cognition)));
+    const class_locomotion = simd.splatInt4(@intCast(@backingInt(SimulationTier.locomotion)));
+    const class_kinematic = simd.splatInt4(@intCast(@backingInt(SimulationTier.kinematic)));
+    const class_lowest = simd.splatInt4(@intCast(@backingInt(SimulationTier.lowest)));
 
     var i = start;
-    const vend = start + simd.vectorizedEnd(end - start);
-    while (i < vend) : (i += simd.lane_count) {
-        const cx = simd.loadInt4(scope.chunk_x[i..]);
-        const cy = simd.loadInt4(scope.chunk_y[i..]);
-        const lv = simd.int4(
-            @intCast(scope.level[i]),
-            @intCast(scope.level[i + 1]),
-            @intCast(scope.level[i + 2]),
-            @intCast(scope.level[i + 3]),
-        );
-        // Chebyshev chunk distance: max over each axis of (under-min, over-max, 0).
+    while (i < end) {
+        const count = @min(simd.lane_count, end - i);
+        const cx = simd.loadInt4Lanes(scope.chunk_x[i..], count);
+        const cy = simd.loadInt4Lanes(scope.chunk_y[i..], count);
+        // Inactive level lanes stay 0. The compact walks only lanesBelow(count).
+        var level_lanes = [_]i32{ 0, 0, 0, 0 };
+        for (0..count) |lane| level_lanes[lane] = @intCast(scope.level[i + lane]);
+        const lv = simd.int4(level_lanes[0], level_lanes[1], level_lanes[2], level_lanes[3]);
+        // Chebyshev chunk distance, then the per-level penalty. The short tail is this kernel.
         const dx = simd.maxInt4(simd.maxInt4(simd.subInt4(min_x, cx), simd.subInt4(cx, max_x)), zero);
         const dy = simd.maxInt4(simd.maxInt4(simd.subInt4(min_y, cy), simd.subInt4(cy, max_y)), zero);
         const chebyshev = simd.maxInt4(dx, dy);
-        // Per-level penalty floors the distance so off-level rows read as far.
         const level_delta = simd.subInt4(lv, region_level);
         const level_abs = simd.maxInt4(level_delta, simd.subInt4(zero, level_delta));
         const distance = simd.maxInt4(chebyshev, simd.mulInt4(level_abs, penalty_per));
-        const over_cog = simd.subInt4(distance, cog);
-        const over_loco = simd.subInt4(distance, loco);
-        const over_kin = simd.subInt4(distance, kin);
-        inline for (0..simd.lane_count) |lane| {
-            const idx = i + lane;
-            var correct_tier: SimulationTier = .cognition;
-            if (over_cog[lane] > 0) correct_tier = .locomotion;
-            if (over_loco[lane] > 0) correct_tier = .kinematic;
-            if (over_kin[lane] > 0) correct_tier = .lowest;
-            if (!scope.always_active[idx] and scope.tier[idx] != correct_tier) {
-                out[count] = .{ .set_simulation_tier = .{ .entity = scope.entities[idx], .tier = correct_tier } };
-                count += 1;
+        const class = simd.selectInt4(
+            simd.greaterThanInt4(distance, kin),
+            class_lowest,
+            simd.selectInt4(
+                simd.greaterThanInt4(distance, loco),
+                class_kinematic,
+                simd.selectInt4(simd.greaterThanInt4(distance, cog), class_locomotion, class_cognition),
+            ),
+        );
+        const classes = simd.toIntArray(class);
+        var live = simd.lanesBelow(count);
+        while (live != 0) {
+            const lane: usize = @ctz(live);
+            live &= live - 1;
+            const row = i + lane;
+            if (scope.always_active[row]) continue;
+            const correct: SimulationTier = @fromBackingInt(@as(u3, @intCast(classes[lane])));
+            if (scope.tier[row] != correct) {
+                out[written] = .{ .set_simulation_tier = .{ .entity = scope.entities[row], .tier = correct } };
+                written += 1;
             }
         }
+        i += count;
     }
-    while (i < end) : (i += 1) {
-        if (scope.always_active[i]) continue;
-        const distance = region.lodDistance(.{ .x = scope.chunk_x[i], .y = scope.chunk_y[i] }, scope.level[i]);
-        const correct_tier = tierForChunkDistance(distance);
-        if (scope.tier[i] != correct_tier) {
-            out[count] = .{ .set_simulation_tier = .{ .entity = scope.entities[i], .tier = correct_tier } };
-            count += 1;
-        }
-    }
-    return count;
+    return written;
 }
 
 const BandMoveSlot = struct {
@@ -3791,7 +3793,9 @@ test "threaded tier policy matches serial" {
     defer data.deinit();
     // All entities start cognition so the cube policy emits a command for every
     // entity that should sit in a farther band — a dense, non-trivial output.
-    for (0..scope_range_alignment_items * 6) |index| {
+    // The extra 3 is the last range's short tail, and the inline path's too.
+    const population = scope_range_alignment_items * 6 + 3;
+    for (0..population) |index| {
         const e = try data.createEntity();
         try data.setMovementBody(e, .{});
         try data.setCollisionResponse(e, .{});

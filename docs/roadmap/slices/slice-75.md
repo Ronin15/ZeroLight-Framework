@@ -2,7 +2,7 @@
 
 > [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](slice-64g.md); [Slice 73](slice-73.md) for its think-interval item; its core-branch items after [Slice 88](../archive/slice-88.md) (branch order) · Track: [Emergent AI](../tracks/emergent-ai.md)
 
-**Status: in progress.** Inert rows, tier mechanics, the tier docs, the dig-stage bench timer, the far-from-observer signal, far path requests, the scope-state classification, the scope-file audit, and the chunk-derive lane kernel have landed. Still open: 73's think interval, four audit findings below, the tests item, and acceptance. Its core-branch items (owner 2026-10-16; index,
+**Status: in progress.** Inert rows, tier mechanics, the tier docs, the dig-stage bench timer, the far-from-observer signal, far path requests, the scope-state classification, the scope-file audit, the chunk-derive lane kernel, and the tier-distance lane kernel have landed. Still open: 73's think interval, three audit findings below, the tests item, and acceptance. Its core-branch items (owner 2026-10-16; index,
 merged order 9b) are the inert-rows item and the tier mechanics: fidelity
 bands, every agent thinking at its band's cadence, whole-population index
 coverage, movement near full rate, and `dormant` for inert rows only. They
@@ -196,14 +196,9 @@ Scope comes from one camera and puts far entities to sleep.
       `chunk_x` and `chunk_y` from lanes. The visual change list stays a
       scalar compact. `chunkCoordFor` stays the scalar for the pending drain.
       Serial and threaded chunk columns match, including a short tail.
-- [ ] `scanTierDistance` drains lanes into scalar tier branches and repeats
-      the compares in a scalar tail (`systems/simulation_scope.zig:1407`).
-      Failure: the chebyshev and the band compares run in lanes, then each
-      lane branches, and the remainder calls `lodDistance` /
-      `tierForChunkDistance` (`memory-performance.md` § SIMD and core math).
-      Pass: distance and tier class stay in lanes through one masked tail of
-      that same kernel. The command compact stays scalar. Serial and threaded
-      tier commands still match, including a short tail.
+- [x] `scanTierDistance` keeps distance and tier class in one lane kernel,
+      including a short tail. The command compact stays scalar. Serial and
+      threaded tier commands match, including a short tail.
 - [ ] Chunk derive grows a destination run inside the change loop
       (`systems/simulation_scope.zig:367`). Failure: `reserveDrawableDestination`
       calls `ensureTotalCapacity` once per visual chunk change, and
