@@ -3565,33 +3565,38 @@ test "deriveChunks cold dest grow fails a second grow of that run" {
     const allocator = std.testing.allocator;
     const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
 
-    // One geometric dest-row grow of a single slot retains enough capacity for
-    // several later per-row reserves. One more visual than that capacity forces a
-    // second grow of the same run on a per-change reserve.
+    // One geometric grow of a cold dest already holds more than three rows, so
+    // the proof uses one more visual than that retained capacity.
     var probe: MovementBodyStore = .{};
     defer probe.deinit(allocator);
     _ = try probe.reserveDrawableSlots(allocator, 0, 1, 0, 1);
-    const one_grow_capacity = probe.runs.items[probe.drawableRunIndex(0, 1, 0).?].rows.capacity;
-    const mover_count = one_grow_capacity + 1;
+    const mover_count = probe.runs.items[probe.drawableRunIndex(0, 1, 0).?].rows.capacity + 1;
 
-    var created = try visualAdvancingMovers(allocator, mover_count);
-    defer created.deinit();
-    var create_counter = std.testing.FailingAllocator.init(allocator, .{});
-    created.allocator = create_counter.allocator();
-    _ = try created.movement_bodies.runForKey(created.allocator, drawableKey(0, 1, 0));
-    created.allocator = allocator;
-    const dest_create_allocs = create_counter.allocations;
-    try std.testing.expectEqual(@as(usize, 0), created.movement_bodies.runs.items[created.movement_bodies.drawableRunIndex(0, 1, 0).?].rows.capacity);
+    var counted = try visualAdvancingMovers(allocator, mover_count);
+    defer counted.deinit();
+    var count_threads = try inlineThreads();
+    defer count_threads.deinit();
+    var count_sys = SimulationScopeSystem.init(allocator);
+    defer count_sys.deinit();
+    try count_sys.reserve(mover_count);
+    var counter = std.testing.FailingAllocator.init(allocator, .{});
+    counted.allocator = counter.allocator();
+    _ = try count_sys.deriveChunks(&counted, &count_threads, grid, .{});
+    counted.allocator = allocator;
+    const total = counter.allocations;
+    try std.testing.expect(total >= 1);
 
     var data = try visualAdvancingMovers(allocator, mover_count);
     defer data.deinit();
+    try std.testing.expect(data.movement_bodies.drawableRunIndex(0, 1, 0) == null);
     var threads = try inlineThreads();
     defer threads.deinit();
     var sys = SimulationScopeSystem.init(allocator);
     defer sys.deinit();
     try sys.reserve(mover_count);
+    // First dest-row grow succeeds; a second grow of that same run fails.
     var failing = std.testing.FailingAllocator.init(allocator, .{
-        .fail_index = dest_create_allocs + 1,
+        .fail_index = total,
     });
     data.allocator = failing.allocator();
     const derived = sys.deriveChunks(&data, &threads, grid, .{});
@@ -3606,15 +3611,16 @@ test "deriveChunks dest scratch allocates nothing after warmup" {
     const allocator = std.testing.allocator;
     const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
 
-    var data = try visualAdvancingMover(allocator);
+    var data = try visualAdvancingMovers(allocator, 2);
     defer data.deinit();
     var threads = try inlineThreads();
     defer threads.deinit();
     var sys = SimulationScopeSystem.init(allocator);
     defer sys.deinit();
-    try sys.reserve(1);
+    try sys.reserve(2);
     _ = try sys.deriveChunks(&data, &threads, grid, .{});
     data.movementBodyPtr(data.movement_bodies.entityAt(0)).?.position_x.* = 600;
+    data.movementBodyPtr(data.movement_bodies.entityAt(1)).?.position_x.* = 600;
 
     const original_sys_allocator = sys.allocator;
     var failing = std.testing.FailingAllocator.init(allocator, .{
@@ -3627,6 +3633,7 @@ test "deriveChunks dest scratch allocates nothing after warmup" {
     _ = try derived;
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
     try expectDrawableAtSettledChunk(&data, 0);
+    try expectDrawableAtSettledChunk(&data, 1);
 }
 
 test "deriveChunks advancing dest OOM restores chunks and source run" {
