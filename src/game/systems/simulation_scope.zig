@@ -50,8 +50,8 @@ const ConstAiAgentSlice = @import("../data_system.zig").ConstAiAgentSlice;
 const ConstMovementBodySlice = @import("../data_system.zig").ConstMovementBodySlice;
 const ConstScopeColumnsSlice = @import("../data_system.zig").ConstScopeColumnsSlice;
 const ScopeColumnsSlice = @import("../data_system.zig").ScopeColumnsSlice;
-const MovementBodySlice = @import("../data_system.zig").MovementBodySlice;
 const MovementBodyStore = @import("../data_system/movement.zig").MovementBodyStore;
+const drawableKey = @import("../data_system/movement.zig").drawableKey;
 const HotI32Slice = @import("../data_system.zig").HotI32Slice;
 const movement_range_alignment_items = @import("../data_system.zig").movement_range_alignment_items;
 const SimulationTier = @import("../simulation_scope.zig").SimulationTier;
@@ -192,6 +192,12 @@ pub const SimulationScopeSystem = struct {
     scope_tier_commands: CommandList = .empty,
     /// Per-range windows of drawable rows whose chunk changed in `deriveChunks`.
     chunk_changes: ChunkChangeList = .empty,
+    /// Per-run visual-change counts for the dest-reserve pass. Length is the reserved slot count.
+    dest_run_counts: std.ArrayList(u32) = .empty,
+    /// First-touch dest run indices for the dest-reserve pass.
+    dest_touched: std.ArrayList(u32) = .empty,
+    dest_scratch_grows: u64 = 0,
+    dest_scratch_grow_logged: bool = false,
     /// Per-range tallies (count + diagnostics) for the threaded passes, one padded
     /// record per range. Each worker writes only its own record; the main thread reads
     /// them after the batch. The three passes run sequentially, so they share it.
@@ -330,6 +336,8 @@ pub const SimulationScopeSystem = struct {
         self.range_tallies.deinit(self.allocator);
         self.scope_tier_commands.deinit(self.allocator);
         self.chunk_changes.deinit(self.allocator);
+        self.dest_run_counts.deinit(self.allocator);
+        self.dest_touched.deinit(self.allocator);
         self.ai_cognition_indices.deinit(self.allocator);
         self.ai_population_indices.deinit(self.allocator);
         self.collision_indices.deinit(self.allocator);
@@ -471,17 +479,33 @@ pub const SimulationScopeSystem = struct {
         // destinations this pass reserved and writes the old chunks back. Standing neighbor
         // reserves stay. The link pass then allocates nothing.
         // Each change is a hash lookup and an append, not a dense float loop.
+        self.reserveDestScratch(bodies.runs.items.len, n) catch |err| {
+            restoreChunkColumns(scope.chunk_x, scope.chunk_y, changes, tallies, items_per_range, range_count);
+            return err;
+        };
+        self.dest_touched.clearRetainingCapacity();
         for (tallies[0..range_count], 0..) |*slot, range_index| {
             const src = range_index * items_per_range;
-            for (changes[src..][0..slot.value.count], 0..) |change, change_index| {
+            for (changes[src..][0..slot.value.count]) |change| {
                 const row: usize = change.movement_index;
-                bodies.reserveDrawableDestination(data.allocator, scope.level[row], scope.chunk_x[row], scope.chunk_y[row]) catch |err| {
-                    rollbackDrawableDestinations(data, changes, tallies, items_per_range, range_index, change_index);
+                self.countDrawableDest(data, scope.level[row], scope.chunk_x[row], scope.chunk_y[row]) catch |err| {
+                    self.releaseCountedDrawableRuns(bodies);
                     restoreChunkColumns(scope.chunk_x, scope.chunk_y, changes, tallies, items_per_range, range_count);
                     return err;
                 };
             }
         }
+        var reserved: usize = 0;
+        for (self.dest_touched.items) |run_index| {
+            const dest = bodies.drawableRunDest(run_index);
+            _ = bodies.reserveDrawableSlots(data.allocator, dest.level, dest.chunk_x, dest.chunk_y, self.dest_run_counts.items[run_index]) catch |err| {
+                rollbackDrawableDestinations(self, bodies, reserved);
+                restoreChunkColumns(scope.chunk_x, scope.chunk_y, changes, tallies, items_per_range, range_count);
+                return err;
+            };
+            reserved += 1;
+        }
+        self.clearDestCounts();
         for (tallies[0..range_count], 0..) |*slot, range_index| {
             const src = range_index * items_per_range;
             for (changes[src..][0..slot.value.count]) |change| {
@@ -491,6 +515,57 @@ pub const SimulationScopeSystem = struct {
         }
         bodies.bumpPoseEpoch();
         return batch;
+    }
+
+    fn reserveDestScratch(self: *SimulationScopeSystem, run_slots: usize, change_bound: usize) !void {
+        const need = run_slots + change_bound;
+        const counts_before = self.dest_run_counts.capacity;
+        const touched_before = self.dest_touched.capacity;
+        self.dest_run_counts.ensureTotalCapacity(self.allocator, need) catch |err| {
+            if (self.dest_run_counts.capacity > counts_before) self.noteDestScratchGrow(need);
+            return err;
+        };
+        self.dest_touched.ensureTotalCapacity(self.allocator, need) catch |err| {
+            if (self.dest_run_counts.capacity > counts_before or self.dest_touched.capacity > touched_before) {
+                self.noteDestScratchGrow(need);
+            }
+            return err;
+        };
+        const old_len = self.dest_run_counts.items.len;
+        if (need > old_len) {
+            self.dest_run_counts.items.len = need;
+            @memset(self.dest_run_counts.items[old_len..need], 0);
+        }
+        if (self.dest_run_counts.capacity > counts_before or self.dest_touched.capacity > touched_before) {
+            self.noteDestScratchGrow(need);
+        }
+    }
+
+    fn noteDestScratchGrow(self: *SimulationScopeSystem, count: usize) void {
+        self.dest_scratch_grows += 1;
+        if (self.dest_scratch_grow_logged) return;
+        self.dest_scratch_grow_logged = true;
+        if (comptime logging.enabled(.warn)) logging.game.warn("drawable dest scratch grew to {d} slots", .{count});
+    }
+
+    fn countDrawableDest(self: *SimulationScopeSystem, data: *DataSystem, level: u16, chunk_x: i32, chunk_y: i32) !void {
+        const bodies = &data.movement_bodies;
+        const run_index = try bodies.runForKey(data.allocator, drawableKey(level, chunk_x, chunk_y));
+        std.debug.assert(run_index < self.dest_run_counts.items.len);
+        if (self.dest_run_counts.items[run_index] == 0) self.dest_touched.appendAssumeCapacity(run_index);
+        self.dest_run_counts.items[run_index] += 1;
+    }
+
+    fn clearDestCounts(self: *SimulationScopeSystem) void {
+        for (self.dest_touched.items) |run_index| {
+            if (run_index < self.dest_run_counts.items.len) self.dest_run_counts.items[run_index] = 0;
+        }
+        self.dest_touched.clearRetainingCapacity();
+    }
+
+    fn releaseCountedDrawableRuns(self: *SimulationScopeSystem, bodies: *MovementBodyStore) void {
+        for (self.dest_touched.items) |run_index| bodies.releaseEmptyDrawableRun(run_index);
+        self.clearDestCounts();
     }
 
     // ---- Collision gather (threaded compaction) ------------------------------
@@ -1784,18 +1859,13 @@ fn drainPendingChunks(self: *SimulationScopeSystem, data: *DataSystem, grid: Sim
     const move = data.movementBodySlice();
     const scope = data.scopeColumnsSlice();
     const bodies = &data.movement_bodies;
+    try self.reserveDestScratch(bodies.runs.items.len, pending.len);
     var written: usize = 0;
     for (pending) |row_u| {
         const row: usize = row_u;
         const chunk = chunkCoordFor(grid, move.position_x[row], move.position_y[row]);
         const old_x = scope.chunk_x[row];
         const old_y = scope.chunk_y[row];
-        if (move.has_primitive_visual[row] and (old_x != chunk.x or old_y != chunk.y)) {
-            bodies.reserveDrawableDestination(data.allocator, scope.level[row], chunk.x, chunk.y) catch |err| {
-                rollbackPendingDrain(bodies, move, scope, self.chunk_changes.items[0..written]);
-                return err;
-            };
-        }
         self.chunk_changes.items[written] = .{
             .movement_index = row_u,
             .old_chunk_x = old_x,
@@ -1805,6 +1875,28 @@ fn drainPendingChunks(self: *SimulationScopeSystem, data: *DataSystem, grid: Sim
         scope.chunk_x[row] = chunk.x;
         scope.chunk_y[row] = chunk.y;
     }
+    self.dest_touched.clearRetainingCapacity();
+    for (self.chunk_changes.items[0..written]) |change| {
+        const row: usize = change.movement_index;
+        if (!move.has_primitive_visual[row]) continue;
+        if (change.old_chunk_x == scope.chunk_x[row] and change.old_chunk_y == scope.chunk_y[row]) continue;
+        self.countDrawableDest(data, scope.level[row], scope.chunk_x[row], scope.chunk_y[row]) catch |err| {
+            self.releaseCountedDrawableRuns(bodies);
+            restorePendingChunks(scope, self.chunk_changes.items[0..written]);
+            return err;
+        };
+    }
+    var reserved: usize = 0;
+    for (self.dest_touched.items) |run_index| {
+        const dest = bodies.drawableRunDest(run_index);
+        _ = bodies.reserveDrawableSlots(data.allocator, dest.level, dest.chunk_x, dest.chunk_y, self.dest_run_counts.items[run_index]) catch |err| {
+            rollbackDrawableDestinations(self, bodies, reserved);
+            restorePendingChunks(scope, self.chunk_changes.items[0..written]);
+            return err;
+        };
+        reserved += 1;
+    }
+    self.clearDestCounts();
     for (self.chunk_changes.items[0..written]) |change| {
         const row: usize = change.movement_index;
         if (!move.has_primitive_visual[row]) continue;
@@ -1814,46 +1906,19 @@ fn drainPendingChunks(self: *SimulationScopeSystem, data: *DataSystem, grid: Sim
     bodies.clearPending();
 }
 
-fn rollbackPendingDrain(
-    bodies: *MovementBodyStore,
-    move: MovementBodySlice,
-    scope: ScopeColumnsSlice,
-    written: []const ChunkChange,
-) void {
+fn restorePendingChunks(scope: ScopeColumnsSlice, written: []const ChunkChange) void {
     for (written) |change| {
-        const row: usize = change.movement_index;
-        const new_x = scope.chunk_x[row];
-        const new_y = scope.chunk_y[row];
-        if (move.has_primitive_visual[row] and (new_x != change.old_chunk_x or new_y != change.old_chunk_y)) {
-            bodies.unreserveDrawableDestination(scope.level[row], new_x, new_y);
-        }
-        scope.chunk_x[row] = change.old_chunk_x;
-        scope.chunk_y[row] = change.old_chunk_y;
+        scope.chunk_x[change.movement_index] = change.old_chunk_x;
+        scope.chunk_y[change.movement_index] = change.old_chunk_y;
     }
 }
 
-fn rollbackDrawableDestinations(
-    data: *DataSystem,
-    changes: []const ChunkChange,
-    tallies: []const GatherTallySlot,
-    items_per_range: usize,
-    failed_range: usize,
-    failed_change: usize,
-) void {
-    const scope = data.scopeColumnsSlice();
-    const bodies = &data.movement_bodies;
-    for (tallies[0..failed_range], 0..) |*slot, range_index| {
-        const src = range_index * items_per_range;
-        for (changes[src..][0..slot.value.count]) |change| {
-            const row: usize = change.movement_index;
-            bodies.unreserveDrawableDestination(scope.level[row], scope.chunk_x[row], scope.chunk_y[row]);
-        }
+fn rollbackDrawableDestinations(self: *SimulationScopeSystem, bodies: *MovementBodyStore, reserved: usize) void {
+    for (self.dest_touched.items[0..reserved]) |run_index| {
+        const dest = bodies.drawableRunDest(run_index);
+        bodies.unreserveDrawableSlots(dest.level, dest.chunk_x, dest.chunk_y, self.dest_run_counts.items[run_index], false);
     }
-    const src = failed_range * items_per_range;
-    for (changes[src..][0..failed_change]) |change| {
-        const row: usize = change.movement_index;
-        bodies.unreserveDrawableDestination(scope.level[row], scope.chunk_x[row], scope.chunk_y[row]);
-    }
+    self.releaseCountedDrawableRuns(bodies);
 }
 
 fn restoreChunkColumns(
@@ -3329,6 +3394,287 @@ test "deriveChunks restores chunk columns when the second relocate runs out of m
     try std.testing.expect(data.data.movement_bodies.drawableRunIndex(0, 0, 0) == null);
 }
 
+test "deriveChunks reserves one drawable dest run for three movers" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var data = try visualAdvancingMovers(allocator, 3);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(3);
+
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    const dest = data.movement_bodies.drawableRunIndex(0, 1, 0).?;
+    try std.testing.expectEqual(@as(usize, 3), data.movement_bodies.drawableRunLength(dest));
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.drawableReservedExtra(0, 1, 0));
+    try std.testing.expect(data.movement_bodies.runs.items[dest].rows.capacity >= 3);
+    try std.testing.expect(data.movement_bodies.runs.items[dest].rows.capacity > 3);
+    if (data.movement_bodies.drawableRunIndex(0, 0, 0)) |source| {
+        try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.drawableRunLength(source));
+    }
+    const capacity = data.movement_bodies.runs.items[dest].rows.capacity;
+
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    try std.testing.expectEqual(capacity, data.movement_bodies.runs.items[dest].rows.capacity);
+}
+
+test "deriveChunks link allocates nothing after dest reserve" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var data = try visualAdvancingMover(allocator);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(1);
+    try warmDrawableDest(&data, 0, 1, 0, 1);
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{
+        .fail_index = 0,
+        .resize_fail_index = 0,
+    });
+    data.allocator = failing.allocator();
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    data.allocator = allocator;
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try expectDrawableAtSettledChunk(&data, 0);
+}
+
+test "deriveChunks link allocates nothing for three movers into one dest" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var data = try visualAdvancingMovers(allocator, 3);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(3);
+    try warmDrawableDest(&data, 0, 1, 0, 3);
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{
+        .fail_index = 0,
+        .resize_fail_index = 0,
+    });
+    data.allocator = failing.allocator();
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    data.allocator = allocator;
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    for (0..3) |index| try expectDrawableAtSettledChunk(&data, index);
+}
+
+test "deriveChunks drain settles two at-rest visuals" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var data = try visualRestingMovers(allocator);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(2);
+
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.pending_chunk_rows.items.len);
+    try expectDrawableAtSettledChunk(&data, 0);
+    try expectDrawableAtSettledChunk(&data, 1);
+}
+
+test "deriveChunks drain link allocates nothing after dest reserve" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var data = try visualRestingMovers(allocator);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(2);
+    try warmDrawableDest(&data, 0, 1, 0, 1);
+    try warmDrawableDest(&data, 0, 2, 0, 1);
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{
+        .fail_index = 0,
+        .resize_fail_index = 0,
+    });
+    data.allocator = failing.allocator();
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    data.allocator = allocator;
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try expectDrawableAtSettledChunk(&data, 0);
+    try expectDrawableAtSettledChunk(&data, 1);
+}
+
+test "deriveChunks drain dest OOM restores chunks and pending" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var counted = try visualRestingMovers(allocator);
+    defer counted.deinit();
+    var count_threads = try inlineThreads();
+    defer count_threads.deinit();
+    var count_sys = SimulationScopeSystem.init(allocator);
+    defer count_sys.deinit();
+    try count_sys.reserve(2);
+    var counter = std.testing.FailingAllocator.init(allocator, .{});
+    counted.allocator = counter.allocator();
+    _ = try count_sys.deriveChunks(&counted, &count_threads, grid, .{});
+    counted.allocator = allocator;
+    const total = counter.allocations;
+    try std.testing.expect(total >= 1);
+
+    var data = try visualRestingMovers(allocator);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(2);
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = total - 1 });
+    data.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, sys.deriveChunks(&data, &threads, grid, .{}));
+    data.allocator = allocator;
+
+    const scope = data.scopeColumnsSliceConst();
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_x[0]);
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_y[0]);
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_x[1]);
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_y[1]);
+    const a = data.movement_bodies.entityAt(0);
+    const b = data.movement_bodies.entityAt(1);
+    try expectRunHolds(&data, 0, 0, 0, a);
+    try expectRunHolds(&data, 0, 0, 0, b);
+    try std.testing.expect(data.movement_bodies.drawableRunIndex(0, 1, 0) == null);
+    try std.testing.expect(data.movement_bodies.drawableRunIndex(0, 2, 0) == null);
+    try std.testing.expectEqual(@as(usize, 2), data.movement_bodies.pending_chunk_rows.items.len);
+
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    try expectDrawableAtSettledChunk(&data, 0);
+    try expectDrawableAtSettledChunk(&data, 1);
+}
+
+test "deriveChunks cold dest grow fails a second grow of that run" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    // One geometric dest-row grow of a single slot retains enough capacity for
+    // several later per-row reserves. One more visual than that capacity forces a
+    // second grow of the same run on a per-change reserve.
+    var probe: MovementBodyStore = .{};
+    defer probe.deinit(allocator);
+    _ = try probe.reserveDrawableSlots(allocator, 0, 1, 0, 1);
+    const one_grow_capacity = probe.runs.items[probe.drawableRunIndex(0, 1, 0).?].rows.capacity;
+    const mover_count = one_grow_capacity + 1;
+
+    var created = try visualAdvancingMovers(allocator, mover_count);
+    defer created.deinit();
+    var create_counter = std.testing.FailingAllocator.init(allocator, .{});
+    created.allocator = create_counter.allocator();
+    _ = try created.movement_bodies.runForKey(created.allocator, drawableKey(0, 1, 0));
+    created.allocator = allocator;
+    const dest_create_allocs = create_counter.allocations;
+    try std.testing.expectEqual(@as(usize, 0), created.movement_bodies.runs.items[created.movement_bodies.drawableRunIndex(0, 1, 0).?].rows.capacity);
+
+    var data = try visualAdvancingMovers(allocator, mover_count);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(mover_count);
+    var failing = std.testing.FailingAllocator.init(allocator, .{
+        .fail_index = dest_create_allocs + 1,
+    });
+    data.allocator = failing.allocator();
+    const derived = sys.deriveChunks(&data, &threads, grid, .{});
+    data.allocator = allocator;
+    _ = try derived;
+    const dest = data.movement_bodies.drawableRunIndex(0, 1, 0).?;
+    try std.testing.expectEqual(mover_count, data.movement_bodies.drawableRunLength(dest));
+    for (0..mover_count) |index| try expectDrawableAtSettledChunk(&data, index);
+}
+
+test "deriveChunks dest scratch allocates nothing after warmup" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var data = try visualAdvancingMover(allocator);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(1);
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    data.movementBodyPtr(data.movement_bodies.entityAt(0)).?.position_x.* = 600;
+
+    const original_sys_allocator = sys.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{
+        .fail_index = 0,
+        .resize_fail_index = 0,
+    });
+    sys.allocator = failing.allocator();
+    const derived = sys.deriveChunks(&data, &threads, grid, .{});
+    sys.allocator = original_sys_allocator;
+    _ = try derived;
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try expectDrawableAtSettledChunk(&data, 0);
+}
+
+test "deriveChunks advancing dest OOM restores chunks and source run" {
+    const allocator = std.testing.allocator;
+    const grid = SimulationScopeSystem.ChunkGrid{ .tile_size = 32, .chunk_size_tiles = 8, .width = 64, .height = 64 };
+
+    var counted = try visualAdvancingMovers(allocator, 2);
+    defer counted.deinit();
+    var count_threads = try inlineThreads();
+    defer count_threads.deinit();
+    var count_sys = SimulationScopeSystem.init(allocator);
+    defer count_sys.deinit();
+    try count_sys.reserve(2);
+    var counter = std.testing.FailingAllocator.init(allocator, .{});
+    counted.allocator = counter.allocator();
+    _ = try count_sys.deriveChunks(&counted, &count_threads, grid, .{});
+    counted.allocator = allocator;
+    const total = counter.allocations;
+    try std.testing.expect(total >= 1);
+
+    var data = try visualAdvancingMovers(allocator, 2);
+    defer data.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.reserve(2);
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = total - 1 });
+    data.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, sys.deriveChunks(&data, &threads, grid, .{}));
+    data.allocator = allocator;
+
+    const scope = data.scopeColumnsSliceConst();
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_x[0]);
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_y[0]);
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_x[1]);
+    try std.testing.expectEqual(@as(i32, 0), scope.chunk_y[1]);
+    const a = data.movement_bodies.entityAt(0);
+    const b = data.movement_bodies.entityAt(1);
+    try expectRunHolds(&data, 0, 0, 0, a);
+    try expectRunHolds(&data, 0, 0, 0, b);
+    try std.testing.expect(data.movement_bodies.drawableRunIndex(0, 1, 0) == null);
+
+    _ = try sys.deriveChunks(&data, &threads, grid, .{});
+    try expectDrawableAtSettledChunk(&data, 0);
+    try expectDrawableAtSettledChunk(&data, 1);
+}
+
 const VisualChunkMover = struct {
     data: DataSystem,
     a: EntityId,
@@ -3347,6 +3693,42 @@ fn visualChunkMovers(allocator: std.mem.Allocator) !VisualChunkMover {
     data.movementBodyPtr(a).?.position_x.* = 300;
     data.movementBodyPtr(b).?.position_x.* = 600;
     return .{ .data = data, .a = a, .b = b };
+}
+
+fn visualAdvancingMover(allocator: std.mem.Allocator) !DataSystem {
+    return visualAdvancingMovers(allocator, 1);
+}
+
+fn visualAdvancingMovers(allocator: std.mem.Allocator, count: usize) !DataSystem {
+    var data = DataSystem.init(allocator);
+    errdefer data.deinit();
+    for (0..count) |_| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = 8, .y = 8 }, .velocity = .{ .x = 1, .y = 0 } });
+        try data.setPrimitiveVisual(entity, testDrawableVisual());
+        data.movementBodyPtr(entity).?.position_x.* = 300;
+    }
+    return data;
+}
+
+fn visualRestingMovers(allocator: std.mem.Allocator) !DataSystem {
+    var data = DataSystem.init(allocator);
+    errdefer data.deinit();
+    const a = try data.createEntity();
+    const b = try data.createEntity();
+    try data.setMovementBody(a, .{ .position = .{ .x = 8, .y = 8 } });
+    try data.setMovementBody(b, .{ .position = .{ .x = 8, .y = 8 } });
+    try data.setPrimitiveVisual(a, testDrawableVisual());
+    try data.setPrimitiveVisual(b, testDrawableVisual());
+    data.movementBodyPtr(a).?.position_x.* = 300;
+    data.movementBodyPtr(b).?.position_x.* = 600;
+    return data;
+}
+
+fn warmDrawableDest(data: *DataSystem, level: u16, chunk_x: i32, chunk_y: i32, count: u32) !void {
+    _ = try data.movement_bodies.reserveDrawableSlots(data.allocator, level, chunk_x, chunk_y, count);
+    // Keep the empty run so a later count reuses its retained capacity.
+    data.movement_bodies.unreserveDrawableSlots(level, chunk_x, chunk_y, count, false);
 }
 
 fn expectRunHolds(data: *DataSystem, level: u16, chunk_x: i32, chunk_y: i32, entity: EntityId) !void {

@@ -27,6 +27,7 @@ const cognition_stagger_n = @import("../simulation_scope.zig").cognition_stagger
 const band_residue_n = @import("../simulation_scope.zig").band_residue_n;
 const math = @import("../../core/math.zig");
 const simd = @import("../../core/simd.zig");
+const logging = @import("../../core/logging.zig");
 
 pub fn validateMovementBody(body: MovementBody) !void {
     if (!std.math.isFinite(body.position.x) or !std.math.isFinite(body.position.y)) return error.InvalidMovementBody;
@@ -206,7 +207,7 @@ const DrawableRun = struct {
     owned_extra: u32 = 0,
 };
 
-fn drawableKey(level: u16, chunk_x: i32, chunk_y: i32) u128 {
+pub fn drawableKey(level: u16, chunk_x: i32, chunk_y: i32) u128 {
     const x: u32 = @bitCast(chunk_x);
     const y: u32 = @bitCast(chunk_y);
     return (@as(u128, level) << 64) | (@as(u128, x) << 32) | y;
@@ -239,6 +240,8 @@ pub const MovementBodyStore = struct {
     arrival_holds: std.ArrayList(ArrivalHold) = .empty,
     // Every world id but 0: its own grid and arrival maps. Id 0 uses the fields above.
     other_worlds: std.AutoHashMapUnmanaged(u32, OtherStaggerWorld) = .empty,
+    drawable_run_grows: u64 = 0,
+    drawable_run_grow_logged: bool = false,
 
     pub fn len(self: *const MovementBodyStore) usize {
         return self.rows.len;
@@ -762,6 +765,18 @@ pub const MovementBodyStore = struct {
         return self.run_of.get(drawableKey(level, chunk_x, chunk_y));
     }
 
+    pub fn drawableRunDest(self: *const MovementBodyStore, run_index: u32) struct { level: u16, chunk_x: i32, chunk_y: i32 } {
+        const key = self.runs.items[run_index].key;
+        const x: u32 = @truncate(key >> 32);
+        const y: u32 = @truncate(key);
+        return .{
+            // `drawableKey` packed `level` in bits 64..79.
+            .level = @intCast(key >> 64),
+            .chunk_x = @bitCast(x),
+            .chunk_y = @bitCast(y),
+        };
+    }
+
     pub fn drawableReservedExtra(self: *const MovementBodyStore, level: u16, chunk_x: i32, chunk_y: i32) u32 {
         const index = self.run_of.get(drawableKey(level, chunk_x, chunk_y)) orelse return 0;
         return self.runs.items[index].reserved_extra;
@@ -903,29 +918,7 @@ pub const MovementBodyStore = struct {
     /// Reserves one unlinked slot on (`level`, `chunk_x`, `chunk_y`). Does not link.
     /// On error, rolls back the run this call created and leaves every other reserve as it was.
     pub fn reserveDrawableDestination(self: *MovementBodyStore, allocator: std.mem.Allocator, level: u16, chunk_x: i32, chunk_y: i32) !void {
-        const key = drawableKey(level, chunk_x, chunk_y);
-        const created = self.run_of.get(key) == null;
-        const run_index = try self.runForKey(allocator, key);
-        const run = &self.runs.items[run_index];
-        if (run.reserved_extra == std.math.maxInt(u32)) {
-            if (created) self.releaseRun(run_index);
-            return error.OutOfMemory;
-        }
-        const slots = run.rows.len + @as(usize, run.reserved_extra) + 1;
-        run.rows.ensureTotalCapacity(allocator, slots) catch |err| {
-            if (created) self.releaseRun(run_index);
-            return err;
-        };
-        run.reserved_extra += 1;
-    }
-
-    /// Returns one pending slot from `reserveDrawableDestination`. Releases the run when it is empty with none left.
-    pub fn unreserveDrawableDestination(self: *MovementBodyStore, level: u16, chunk_x: i32, chunk_y: i32) void {
-        const run_index = self.run_of.get(drawableKey(level, chunk_x, chunk_y)).?;
-        const run = &self.runs.items[run_index];
-        std.debug.assert(run.reserved_extra > run.owned_extra);
-        run.reserved_extra -= 1;
-        if (run.rows.len == 0 and run.reserved_extra == 0) self.releaseRun(run_index);
+        _ = try self.reserveDrawableSlots(allocator, level, chunk_x, chunk_y, 1);
     }
 
     /// Reserves `count` unlinked slots. True when this call created the run.
@@ -947,12 +940,21 @@ pub const MovementBodyStore = struct {
             if (created) self.releaseRun(run_index);
             return error.OutOfMemory;
         };
+        const capacity_before = run.rows.capacity;
         run.rows.ensureTotalCapacity(allocator, slots) catch |err| {
             if (created) self.releaseRun(run_index);
             return err;
         };
+        if (run.rows.capacity > capacity_before) self.noteDrawableRunGrow();
         run.reserved_extra = extra;
         return created;
+    }
+
+    fn noteDrawableRunGrow(self: *MovementBodyStore) void {
+        self.drawable_run_grows += 1;
+        if (self.drawable_run_grow_logged) return;
+        self.drawable_run_grow_logged = true;
+        if (comptime logging.enabled(.warn)) logging.game.warn("drawable run grew", .{});
     }
 
     /// Returns `count` slots from `reserveDrawableSlots`. Releases the run when `created` and it is empty with none left.
@@ -1080,7 +1082,8 @@ pub const MovementBodyStore = struct {
         drawn.items(.position_z)[slot] = body.position_z;
     }
 
-    fn runForKey(self: *MovementBodyStore, allocator: std.mem.Allocator, key: u128) !u32 {
+    /// Creates the run for `key` when it is absent. Does not reserve a slot or grow run rows.
+    pub fn runForKey(self: *MovementBodyStore, allocator: std.mem.Allocator, key: u128) !u32 {
         if (self.run_of.get(key)) |index| return index;
         const index = if (self.free_runs.pop()) |freed| freed else blk: {
             try self.runs.ensureTotalCapacity(allocator, self.runs.items.len + 1);
@@ -1100,6 +1103,13 @@ pub const MovementBodyStore = struct {
         run.reserved_extra = 0;
         run.owned_extra = 0;
         return index;
+    }
+
+    /// Releases a live run that is empty and holds no reserve. A standing neighbor hold stays.
+    pub fn releaseEmptyDrawableRun(self: *MovementBodyStore, run_index: u32) void {
+        const run = &self.runs.items[run_index];
+        if (!run.live) return;
+        if (run.rows.len == 0 and run.reserved_extra == 0) self.releaseRun(run_index);
     }
 
     fn releaseRun(self: *MovementBodyStore, run_index: u32) void {
@@ -1528,6 +1538,16 @@ test "relink keeps a reserved drawable run when its last occupant leaves first" 
     try std.testing.expectEqual(departed, store.rows.slice().items(.drawable_run)[leaving_index]);
     try std.testing.expectEqual(@as(u32, 0), store.runs.items[entered].reserved_extra);
     try std.testing.expectEqual(@as(u32, 0), store.runs.items[departed].reserved_extra);
+}
+
+test "drawable reserveDrawableSlots grows an empty dest run" {
+    var store: MovementBodyStore = .{};
+    defer store.deinit(std.testing.allocator);
+    const created = try store.reserveDrawableSlots(std.testing.allocator, 0, 1, 0, 3);
+    try std.testing.expect(created);
+    try std.testing.expectEqual(@as(u32, 3), store.drawableReservedExtra(0, 1, 0));
+    const run_index = store.drawableRunIndex(0, 1, 0).?;
+    try std.testing.expect(store.runs.items[run_index].rows.capacity >= 3);
 }
 
 test "a failed drawable slot reserve leaves the standing run" {
