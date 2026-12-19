@@ -50,8 +50,8 @@ state rebuilt to equal a fresh init) and the single `buildFingerprint()`.
   count (harness, 64C runner, 52C soak). NaN-free columns hash as raw bytes.
   Vector NaN primitives live in `core/simd.zig`.
 - Terrain hashes per chunk on the thread system; serial equals threaded
-  (`.grok/rules/threading.md`); nothing is sized to level area or world
-  extent (`.grok/rules/budgets-capacities.md`); no allocation; owner thread
+  (`.cursor/rules/threading.mdc`); nothing is sized to level area or world
+  extent (`.cursor/rules/budgets-capacities.mdc`); no allocation; owner thread
   only. Tag is live + 1 (Table T6).
 - `buildFingerprint()` (app version, Zig version, checksum tag) is the only
   build fingerprint; its consumer is 46's save header.
@@ -68,7 +68,7 @@ state rebuilt to equal a fresh init) and the single `buildFingerprint()`.
   static-collider store, the per-level stored-trigger trees
   (`CollisionSystem.trigger_store`), and the path registry are derived and
   normalized: rebuilt on load from world and statics data, never saved
-  (`.grok/rules/simulation.md` § Persistent data). Derived
+  (`.cursor/rules/simulation.mdc` § Persistent data). Derived
   perception state is normalized.
 - `normalizeDerivedState`: afterwards every normalized field equals a freshly
   initialized pipeline's over the same `DataSystem`, `WorldSystem`, and config,
@@ -111,8 +111,8 @@ state rebuilt to equal a fresh init) and the single `buildFingerprint()`.
       classes, normalization); `docs/architecture.md` Gameplay Data; DW bench
       case.
 - [ ] Rule additions when this lands: checksum field classification and
-      normalized saves (`.grok/rules/simulation.md`); normalize completeness
-      (`.grok/rules/pathfinding.md`).
+      normalized saves (`.cursor/rules/simulation.mdc`); normalize completeness
+      (`.cursor/rules/pathfinding.mdc`).
 
 ### Acceptance checks
 
@@ -125,4 +125,4 @@ state rebuilt to equal a fresh init) and the single `buildFingerprint()`.
       --details`: cost grows linearly with hashed state across at least three
       sizes (level size, depth, population), the threaded case is at or below
       serial, and serial shows no regression beyond spread against 49's v1
-      (`.grok/rules/tests-benchmarks.md`).
+      (`.cursor/rules/tests-benchmarks.mdc`).

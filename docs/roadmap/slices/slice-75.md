@@ -75,20 +75,20 @@ Scope comes from one camera and puts far entities to sleep.
   movement stays near full rate; `dormant` only for inert things, which still
   change slowly; only unimportant ambient spawns are recycled, far from the
   observer; worlds the observer is not in still step; nothing is evicted from
-  the simulation (`.grok/rules/engine-design.md` § Target scale).
+  the simulation (`.cursor/rules/engine-design.mdc` § Target scale).
 - Tiers set fidelity, never whether an entity advances
-  (`.grok/rules/simulation.md` § Scope and tiers).
+  (`.cursor/rules/simulation.mdc` § Scope and tiers).
 - Cadences are pure functions of deterministic state (band, entity,
   `StepIndex`), never wall clock, render cadence, or measured cost
-  (`.grok/rules/simulation.md` § Determinism). Per-step work budgets are
+  (`.cursor/rules/simulation.mdc` § Determinism). Per-step work budgets are
   fixed counts with deterministic deferral
-  (`.grok/rules/budgets-capacities.md`).
+  (`.cursor/rules/budgets-capacities.mdc`).
 - Scope derives from the observer's fixed-step view and defines a lowest
   band that 74 applies to worlds the observer is not in, instead of the
   full-active fallback. The Scope-and-tiers rule names a single `sim_view`
   and is updated in the same change.
 - Far agents path over the whole-world chunked nav within the fixed per-step
-  request budget (`.grok/rules/pathfinding.md`; needs 64G).
+  request budget (`.cursor/rules/pathfinding.mdc`; needs 64G).
 - 62 owns the important/ambient population classes and the recycling
   itself; 75 provides the deterministic far-from-observer signal it uses.
 - 75 owns spatial-index coverage of the whole population: every agent thinks,
@@ -96,11 +96,11 @@ Scope comes from one camera and puts far entities to sleep.
   band.
 - Think work follows population divided by each band's cadence. The index
   and movement follow the agents, every step. None of that grows with world
-  extent (`.grok/rules/engine-design.md` § Cost model). Serial and threaded
-  paths have parity (`.grok/rules/threading.md`).
+  extent (`.cursor/rules/engine-design.mdc` § Cost model). Serial and threaded
+  paths have parity (`.cursor/rules/threading.mdc`).
 - Think-set membership is the rows that can think this step. It does not
   scan the indexed population to drop the ones that are not due. The index
-  still covers every AI row (`.grok/rules/engine-design.md` § Cost model).
+  still covers every AI row (`.cursor/rules/engine-design.mdc` § Cost model).
 - Needs from 64G: whole-world chunked nav. From 73: the per-agent think
   interval, which 75's distance bands feed as one input (55's idle coasting
   is another).
@@ -114,7 +114,7 @@ Scope comes from one camera and puts far entities to sleep.
 ### Checklist
 
 - [x] Fidelity bands from the observer, including a lowest band for 74; the
-      § Scope and tiers rule in `.grok/rules/simulation.md` updated in the
+      § Scope and tiers rule in `.cursor/rules/simulation.mdc` updated in the
       same change. Landed: `cognition` / `locomotion` / `kinematic` / `lowest`
       at 16 / 32 / 48 chunks and beyond, think cadences 4 / 16 / 32 / 64.
       A null region assigns `lowest`.
@@ -153,7 +153,7 @@ Scope comes from one camera and puts far entities to sleep.
       cases printed `settled=no`, so collision main is not the verdict.
 - [x] Bench-only (`--details`) timers for the untimed stages, so the
       `production-step` census attributes the 2–20% `untimed` share before
-      this slice's policy change (`.grok/rules/threading.md`). Landed
+      this slice's policy change (`.cursor/rules/threading.mdc`). Landed
       (`f59cf3b`) for scope gather, cognition order, collision scope, plane
       traversal, tier policy, and action react (`BenchTiming`,
       `src/app/runtime_perf_log.zig:331-338`; census

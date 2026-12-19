@@ -10,7 +10,7 @@ Goal: render collect work and its record and command capacity follow the
 rows in the visible chunks, never the world's population. The GPU tile fill
 is a stage and stays inline, because a worker dispatch costs more than the
 copy. The renderer, sprite batch, text, and GPU buffers meet the cost model
-and `.grok/rules/render.md` in the backend pass.
+and `.cursor/rules/render.mdc` in the backend pass.
 
 ### Current foundation
 
@@ -29,12 +29,12 @@ and `.grok/rules/render.md` in the backend pass.
 ### Architecture notes
 
 - Render visibility is the camera chunk window plus AABB
-  (`.grok/rules/render.md`). Collect cost follows what is visible
-  (`.grok/rules/engine-design.md` § Cost model).
+  (`.cursor/rules/render.mdc`). Collect cost follows what is visible
+  (`.cursor/rules/engine-design.mdc` § Cost model).
 - The record and command capacities grow at the pre-reserve before the
-  submission pass (`.grok/rules/memory-performance.md`). The GPU tile fill
+  submission pass (`.cursor/rules/memory-performance.mdc`). The GPU tile fill
   is a stage; the tuner keeps it inline.
-- Render state and draw records are per world (`.grok/rules/render.md`);
+- Render state and draw records are per world (`.cursor/rules/render.mdc`);
   74 binds presentation to the viewed world.
 - The backend pass is review-only (`zig-best-practices-review`), followed by
   local fixes.
@@ -54,7 +54,7 @@ and `.grok/rules/render.md` in the backend pass.
       collect resolves each row's level by slot (`render_prep.zig:388`)
       before its chunk test (`:395`). Constraint: the per-visible-chunk
       source reads each (level, chunk)'s rows as one contiguous run
-      (contiguity audit H4; `.grok/rules/memory-performance.md`
+      (contiguity audit H4; `.cursor/rules/memory-performance.mdc`
       § Data-oriented design); the source is this slice's design.
       Measured: `render-game-prep-offview` above. Pass: collect time and the
       record and command capacities flat in off-view rows (group doc); the

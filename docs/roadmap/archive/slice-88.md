@@ -48,8 +48,8 @@ in its owning slice.
       where the stripe would alias. Item `1024008001024` printed
       `thinking_step=24-24` on `serial-direct` and
       `thread-adaptive-tuned-range`
-      (`.grok/rules/engine-design.md` § Cost model,
-      `.grok/rules/tests-benchmarks.md` § Benchmarks). Assignment is
+      (`.cursor/rules/engine-design.mdc` § Cost model,
+      `.cursor/rules/tests-benchmarks.mdc` § Benchmarks). Assignment is
       derived. The balance is measured. Not the hot-pass layout item.
 - [x] The AI store stays in think-key order. `mergeThinkSet`
       (`simulation_scope.zig:1047`) replaces `compactCognition`. One
@@ -61,7 +61,7 @@ in its owning slice.
       faction, world level, and drawable runs are not phase-ordered.
       `scope-cognition` `1004096`, both inline: base 14.0 us, tree
       5.2 us, `indexed=4096 thinking=1024`
-      (`.grok/rules/memory-performance.md` § Data-oriented design,
+      (`.cursor/rules/memory-performance.mdc` § Data-oriented design,
       § SIMD and core math). `ai-cell-ordered` and
       `perception-cell-ordered` are gone. `ai-memory-shuffled` and
       `ai-affect-shuffled` stay.
@@ -73,9 +73,9 @@ in its owning slice.
       the center is `(position + offset) + size * 0.5` (`:662`), and a
       player without a body or without bounds is not an entry. Commit
       stays movement-row order, the player first among moves
-      (`.grok/rules/memory-performance.md` § Data-oriented design,
-      § SIMD and core math, `.grok/rules/simulation.md` § Controllers
-      and processors, `.grok/rules/threading.md` § What runs where).
+      (`.cursor/rules/memory-performance.mdc` § Data-oriented design,
+      § SIMD and core math, `.cursor/rules/simulation.mdc` § Controllers
+      and processors, `.cursor/rules/threading.mdc` § What runs where).
       Derived, no bench.
 - [x] Affect's gather leaves main. `gatherAffectData`
       (`systems/affect.zig:259`) dispatches `gatherAffectJob` (`:376`)
@@ -85,9 +85,9 @@ in its owning slice.
       is that job inline (`shapeBatch`, `:2467`). The pipeline step
       (`simulation_pipeline.zig:3567`) is serial == threaded, and after
       `reserve` a failing affect allocator allocates nothing
-      (`.grok/rules/threading.md` § What runs where,
+      (`.cursor/rules/threading.mdc` § What runs where,
       § Writes, capacity, and determinism,
-      `.grok/rules/memory-performance.md` § Data-oriented design,
+      `.cursor/rules/memory-performance.mdc` § Data-oriented design,
       § SIMD and core math). Derived, no bench.
 - [x] AI memory's visibility pass reads perception in row order.
       `thinkPackJob` (`simulation_scope.zig:1854`) writes paired perception
@@ -98,7 +98,7 @@ in its owning slice.
       index (`i`, or `rows[k]`). `translateJob` (`:422`) asserts the
       indices match. The ring scan stays scalar. A gapped set uses the
       memory row for both
-      (`.grok/rules/memory-performance.md` § Data-oriented design,
+      (`.cursor/rules/memory-performance.mdc` § Data-oriented design,
       § SIMD and core math). Measured on the tuned case and
       `serial-direct` of `ai-memory`, `ai-memory-shuffled`,
       `ai-memory-perception-shuffled`, and `ai-memory-sparse`.
@@ -118,8 +118,8 @@ in its owning slice.
       entity, mask, scope level, and drawable run as they were; a commit
       that gets past that reserve allocates nothing while it applies. The
       proof is two visual creates, and one `set_world_level` that changes
-      level (`.grok/rules/budgets-capacities.md`,
-      `.grok/rules/simulation.md` § Events and streams).
+      level (`.cursor/rules/budgets-capacities.mdc`,
+      `.cursor/rules/simulation.mdc` § Events and streams).
 - [x] Neighbor drawable reservations are a shared count on the run.
       Each row records the holds (`neighbor_below` / `neighbor_above`,
       `movement.zig:94-95`; `owned_extra` of `reserved_extra`,
@@ -139,8 +139,8 @@ in its owning slice.
       leave that chunk; one row cannot consume another's reservation; a
       failed reserve leaves every other row's standing reservation as it
       was. Proof: `system.zig:2208`, `system.zig:2229`, `movement.zig:1412`
-      (`.grok/rules/engine-design.md` § Cost model,
-      `.grok/rules/budgets-capacities.md`).
+      (`.cursor/rules/engine-design.mdc` § Cost model,
+      `.cursor/rules/budgets-capacities.mdc`).
 - [x] The structural projection map is sized to projecting commands, and a
       zero count does not walk retained slots (preflight clear and ensure,
       `structural.zig:613`, `structural.zig:623`; `set_simulation_tier`
@@ -151,7 +151,7 @@ in its owning slice.
       Pass: a step with no projecting commands does not allocate and does
       not walk a retained capacity; a step that projects K entities costs
       O(K), and the following empty step does not walk that capacity
-      (`.grok/rules/engine-design.md` § Cost model).
+      (`.cursor/rules/engine-design.mdc` § Cost model).
 - [x] A slot whose generation would wrap is not reused
       (`retiredSlotGeneration`, `types.zig:182`; destroy stores it,
       `system.zig:233`; `createEntity` unlinks a `maxInt(u32)` head,
@@ -161,7 +161,7 @@ in its owning slice.
       occupant (`resolveSlotConst`, `system.zig:1147`). Pass: a slot whose
       generation would wrap is not reused, the failure is `OutOfMemory`,
       and an id from the previous cycle does not resolve
-      (`.grok/rules/budgets-capacities.md`).
+      (`.cursor/rules/budgets-capacities.mdc`).
 - [x] Releasing one stagger world destroys only that world's holders
       (`releaseStaggerWorld`, `system.zig:341`; holder list
       `movement.zig:220`; the allow-record reserve is `system.zig:344`,
@@ -171,8 +171,8 @@ in its owning slice.
       destroys only W's holders and touches no other world's rows; a forced
       out-of-memory error before the first destroy leaves W's rows and maps
       unchanged, and the caller receives `OutOfMemory`
-      (`.grok/rules/engine-design.md` § Cost model,
-      `.grok/rules/budgets-capacities.md`).
+      (`.cursor/rules/engine-design.mdc` § Cost model,
+      `.cursor/rules/budgets-capacities.mdc`).
 - [x] `validateAiAgent` bounds `last_score`, `commitment_remaining`, and
       `sticky_bonus` the way the gains are (`agents.zig:37-41`;
       `max_ai_commitment_max_steps`, `types.zig:666`). Failure: a create
@@ -180,9 +180,9 @@ in its owning slice.
       `max_ai_commitment_max_steps`, or an unbounded sticky bonus is stored
       and read on later steps. Pass: those three are bounded the way the
       gains are, and a payload outside that is `InvalidAiAgent`
-      (`.grok/rules/zig-style.md` § Errors and resources).
+      (`.cursor/rules/zig-style.mdc` § Errors and resources).
 - [x] A store's `u32` row cap fails as `OutOfMemory` at its growth seam
-      (`.grok/rules/budgets-capacities.md`; `fce97cd`). No `TooMany*` member
+      (`.cursor/rules/budgets-capacities.mdc`; `fce97cd`). No `TooMany*` member
       remains in `src/game/data_system/` or `dig_controller.zig`; cap tests at
       `structural.zig:772-774`.
 - [x] Step contracts (`simulation.zig`): per-step stream capacity and reserve
@@ -200,8 +200,8 @@ in its owning slice.
       larger count. Pass: `navigation_intents` follow AI rows, and `intents`
       and `path_requests` follow steering rows, summed over worlds; a reserve
       where bodies or bounds exceed those rows does not grow the three
-      streams (`.grok/rules/engine-design.md` § Cost model,
-      `.grok/rules/budgets-capacities.md`). Derived, no bench. Not the
+      streams (`.cursor/rules/engine-design.mdc` § Cost model,
+      `.cursor/rules/budgets-capacities.mdc`). Derived, no bench. Not the
       neighbor-index item.
 - [x] Commands past the `.structural_commit` share defer to a later step
       (`reserveDeferredStructural`, `simulation.zig:870`;
@@ -210,7 +210,7 @@ in its owning slice.
       Failure scenario (derived, no bench): a kill burst, collapse, or
       explosion over the share stops the step. Pass: an over-share burst
       defers and the step succeeds, identical serial and threaded
-      (`.grok/rules/budgets-capacities.md`).
+      (`.cursor/rules/budgets-capacities.mdc`).
 - [x] Pipeline scheduler: per-step work in `update` and the growth seam
       outside the stages, and any per-item work on main between stages.
       `update` and the steady seam do not walk rows (derived, no bench).
@@ -226,8 +226,8 @@ in its owning slice.
       the run prefixes with nine searches of the sorted think keys. Pass:
       that maintenance costs the rows whose index changed and is not
       per-item work on the main thread. Serial
-      and threaded results stay identical (`.grok/rules/threading.md`
-      § What runs where, `.grok/rules/engine-design.md` § Cost model).
+      and threaded results stay identical (`.cursor/rules/threading.mdc`
+      § What runs where, `.cursor/rules/engine-design.mdc` § Cost model).
       Derived, no bench. Retie writes are not bucketed by destination: a
       destination sort is a worse order, and no later loop streams the
       slot table. Not a rule edit. Not the hot-pass layout item.
@@ -236,8 +236,8 @@ in its owning slice.
       the sorted think keys (`thinkRunEdge`, `:1576`) publish the run
       prefixes. `gatherAiPopulations` still begins at `haloCount()`.
       Place and sort did not gain a per-row edge store
-      (`.grok/rules/threading.md` § What runs where,
-      `.grok/rules/engine-design.md` § Cost model). Derived, no bench.
+      (`.cursor/rules/threading.mdc` § What runs where,
+      `.cursor/rules/engine-design.mdc` § Cost model). Derived, no bench.
       Not the hot-pass layout item.
 - [x] The growth seam sizes the scope AI lists, the steering scratch, and
       the goal table to every body. Scope AI lists follow AI rows
@@ -253,12 +253,12 @@ in its owning slice.
       bounds increase that does not raise those counts does not grow
       them. Collision indices, tier commands, chunk-change windows,
       plane-entry windows, and the plane scratch stay on the body cap
-      (`scope.reserve`, seam `:1290`) (`.grok/rules/engine-design.md`
-      § Cost model, `.grok/rules/budgets-capacities.md`,
-      `.grok/rules/memory-performance.md` § Hot paths). Derived, no
+      (`scope.reserve`, seam `:1290`) (`.cursor/rules/engine-design.mdc`
+      § Cost model, `.cursor/rules/budgets-capacities.mdc`,
+      `.cursor/rules/memory-performance.mdc` § Hot paths). Derived, no
       bench. Not the neighbor-index item.
 - [x] Core kernels (`simd.zig`, `math.zig`, `rng.zig`; and `logging.zig`
-      against `.grok/rules/zig-style.md` § Logging, which no other pass
+      against `.cursor/rules/zig-style.mdc` § Logging, which no other pass
       covers; docs audit L5): primitive coverage
       for the reworked hot loops of 84–87, scalar/SIMD parity tests, and any
       hand-rolled primitive left in a system. The reworked loops that already
@@ -271,7 +271,7 @@ in its owning slice.
       (`:561`) is the finite reference only. A non-finite tail row keeps
       its previous facing. Serial and threaded facing match. The threaded
       fixture is two ranges and one worker: main runs the last 3-row batch
-      (`.grok/rules/memory-performance.md` § SIMD and core math). Derived,
+      (`.cursor/rules/memory-performance.mdc` § SIMD and core math). Derived,
       no bench.
 - [x] Index key fill's tail is the lane kernel (`fillSlots`,
       `spatial_index.zig:1371`). A 1–3 slot remainder is that kernel once.
@@ -279,14 +279,14 @@ in its owning slice.
       bit-identical to `keyForPosition` (`:1307`). The fill does not call
       it. `chooseSplitters` (`:1664`) still does, once per fixed sample.
       Slot resolve inside a group stays scalar
-      (`.grok/rules/memory-performance.md` § SIMD and core math). Derived,
+      (`.cursor/rules/memory-performance.mdc` § SIMD and core math). Derived,
       no bench.
 - [x] Sprite lanes use a core sin/cos lane primitive (`sinCosFloat4`,
       `simd.zig:837`; `writeSpriteLanes`, `sprite_batch.zig:789`). One
       call per group, tail included. Finite lanes match `math.sinCos`
       (`math.zig:162`). Inactive lanes are not stored. `writeSpriteQuad`
       stays the one-angle scalar call. The 6-vertex store is unchanged
-      (`.grok/rules/memory-performance.md` § SIMD and core math). Derived,
+      (`.cursor/rules/memory-performance.mdc` § SIMD and core math). Derived,
       no bench.
 - [x] The saturating ceil is `ceilToI32` (`math.zig:43`), `lossyCast`
       of `@ceil`, the same saturation contract as `floorToI32`.
@@ -294,13 +294,13 @@ in its owning slice.
       `gatherRow` (`perception.zig:524`) each call it once on the
       quotient. A query ceils once, before its candidate loop. A kept
       gather row ceils once. No dense column of radii, so no lane form
-      (`.grok/rules/memory-performance.md` § SIMD and core math).
+      (`.cursor/rules/memory-performance.mdc` § SIMD and core math).
       Derived, no bench.
 - [x] Contact loudness uses `math.clamp` (`penetrationScale`,
       `contact_query.zig:30`; `math.zig:27`). A NaN penetration stays
       NaN. `+inf` is 1 and `-inf` is 0.25. The finite curve is
       unchanged. No penetration column, so no `clampFloat4`
-      (`.grok/rules/memory-performance.md` § SIMD and core math).
+      (`.cursor/rules/memory-performance.mdc` § SIMD and core math).
       Derived, no bench.
 - [x] Frame warns sit behind `comptime logging.enabled(.warn)`. A
       repeated 0×0 acquire returns at `noteZeroSizeSwapchain`
@@ -311,7 +311,7 @@ in its owning slice.
       (`world/render.zig:937`), the layer-drop warn (`:967`), and the
       audio command and control warns (`audio.zig:347`, `:550`) format
       inside the same gate. Their latches stay outside it
-      (`.grok/rules/zig-style.md` § Logging). Derived, no bench.
+      (`.cursor/rules/zig-style.mdc` § Logging). Derived, no bench.
 - [x] The population seam sizes the neighbor index and the per-AI scratch by
       AI rows, never every movement body (code audit M2; the index is 84's).
       `navigation_intent_capacity` (`simulation_pipeline.zig:877`) is the
@@ -330,10 +330,10 @@ in its owning slice.
       memory-only increase grows only the memory side. An AI increase grows
       the index and the AI, perception, and affect totals and leaves
       `reserved_memory_rows` unchanged
-      (`.grok/rules/engine-design.md` § Cost model,
-      `.grok/rules/budgets-capacities.md`). Derived, no bench.
+      (`.cursor/rules/engine-design.mdc` § Cost model,
+      `.cursor/rules/budgets-capacities.mdc`). Derived, no bench.
 - [x] The runtime perf log carries only change-path cost-driver stages (code
-      audit L1; `.grok/rules/threading.md`). Landed for `BatchStage`
+      audit L1; `.cursor/rules/threading.mdc`). Landed for `BatchStage`
       (`005cdae`): 11 change-path drivers, the rest `BenchBatchStage`
       (`src/app/runtime_perf_log.zig:217-300`). The `pipeline_*` timers are
       [slice 50](../slices/slice-50.md)'s open item.
@@ -344,7 +344,7 @@ in its owning slice.
       (`data_system/types.zig:28`); no private `alignForwardAnyAlign` copy
       remains in the systems.
 - [x] Benches at the worst-case shape each finding's bound names, with the
-      shape asserts landing with each fix (`.grok/rules/tests-benchmarks.md`).
+      shape asserts landing with each fix (`.cursor/rules/tests-benchmarks.mdc`).
       `scope-cognition` `interleaved_runs` `2001024` / `2004096` / `2010000`
       (`thread-adaptive-tuned-range`): both runs non-empty, the other phases
       empty, a phase-0 row before the last always-active row, and
@@ -365,8 +365,8 @@ in its owning slice.
       counts and `scratch_growth_logged` is false (`:224-226`). The
       warning stays the once-per-system growth signal
       (`systems/ai_memory.zig:359`)
-      (`.grok/rules/engine-design.md` § Cost model,
-      `.grok/rules/tests-benchmarks.md` § Benchmarks).
+      (`.cursor/rules/engine-design.mdc` § Cost model,
+      `.cursor/rules/tests-benchmarks.mdc` § Benchmarks).
 - [x] Docs: `docs/architecture.md` (DataSystem, pipeline);
       `docs/simulation-tiers-and-pipeline.md`.
 

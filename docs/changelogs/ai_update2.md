@@ -64,7 +64,7 @@ never scale with world size, and allocation-free claims carry
   richer `stageContract` freshness (including `world_tiles` / movement poses).
 - Broad **steering** work: event-driven static obstacles, movement-index cache,
   separation/candidate caps, multi-level path `start_level` from scope.
-- **Agent tooling**: Grok Build under `.grok/` (agents, multi-phase skills,
+- **Agent tooling**: Grok Build under `.cursor/` (agents, multi-phase skills,
   module presets) and Cursor under `.cursor/`; shared contract in
   `Agents.md` / `AGENTS.md` / `CLAUDE.md`.
 - **`tools/lint_idioms.py`** + `zig build idiom-lint` gate (naming, NaN idiom,
@@ -211,7 +211,7 @@ never scale with world size, and allocation-free claims carry
   `catch unreachable` only with `// lint:allow catch-unreachable: <reason>`.
 - LTO options in `build.zig` (Mach-O full LTO skipped where inappropriate).
 - Test stderr suppress for cleaner suite output.
-- Grok-native specialists and multi-phase skills under `.grok/`; Cursor agents
+- Grok-native specialists and multi-phase skills under `.cursor/`; Cursor agents
   and rules under `.cursor/`; root `Agents.md` / `AGENTS.md` / `CLAUDE.md` share
   ownership, hot-path, and bench≠test rules without requiring one tree to load
   the other.

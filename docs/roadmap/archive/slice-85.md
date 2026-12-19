@@ -44,13 +44,13 @@ Landed behavior. Measured numbers below are Debug, `x86_64_v2`.
 
 ### Architecture notes
 
-- Neighbor queries use the shared index (`.grok/rules/simulation.md`).
-- A create costs work in what it changed (`.grok/rules/engine-design.md`
+- Neighbor queries use the shared index (`.cursor/rules/simulation.mdc`).
+- A create costs work in what it changed (`.cursor/rules/engine-design.mdc`
   § Cost model).
-- Each hot loop carries a SIMD verdict (`.grok/rules/memory-performance.md`
+- Each hot loop carries a SIMD verdict (`.cursor/rules/memory-performance.mdc`
   § SIMD).
-- The serial path is the stage run inline (`.grok/rules/threading.md`,
-  `.grok/rules/tests-benchmarks.md`).
+- The serial path is the stage run inline (`.cursor/rules/threading.mdc`,
+  `.cursor/rules/tests-benchmarks.mdc`).
 
 ### Checklist
 

@@ -8,7 +8,7 @@ recorded data (owner 2026-10-25: recorded, not chased); the wake-posting item mo
 [slice 90](../archive/slice-90.md).** Owner 2026-10-23: a slice for the
 world-gate and batch-tuner follow-ups. Ordered first in the core branch (owner delegated to the
 criteria 2026-10-24): its tuner fixes change how every later slice's tuned cases are judged
-(`.grok/rules/tests-benchmarks.md` § Benchmarks). The `750ce0a` baseline predates its tuner
+(`.cursor/rules/tests-benchmarks.mdc` § Benchmarks). The `750ce0a` baseline predates its tuner
 change; the one whole-suite Debug run after it is `.claude/reports/bench-suite-6b7138e.txt`
 (later tuner changes ran targeted groups; verdicts in `.claude/reports/slice89-verdicts.md`).
 
@@ -114,8 +114,8 @@ fixture and grouped by chunk only if they cost there.
       (`.claude/reports/slice89-wake-diag.md`). Data and pass conditions are in
       slice 90.
 - [x] World gate access order under the data rules
-      (`.grok/rules/memory-performance.md` § Data-oriented design,
-      `.grok/rules/engine-design.md` § Target scale: the chunk is the unit).
+      (`.cursor/rules/memory-performance.mdc` § Data-oriented design,
+      `.cursor/rules/engine-design.mdc` § Target scale: the chunk is the unit).
       The wide pair paints each chunk's bit block in chunk order, then shuffles
       or sorts the rows. ReleaseFast, 3 reps, this host. Serial, scattered
       against sorted: 94.8 us (spread 49.9%) against 77.5 us (42.4%) at 4,096
@@ -126,7 +126,7 @@ fixture and grouped by chunk only if they cost there.
       spread); 75.6 us (12.9%) against 60.9 us (19.9%) at 16,384; 201.4 us
       (19.7%) against 153.2 us (34.5%) at 65,536. The 16,384 and 65,536 tuned
       reps do not overlap, and the gap is under 1 ns/body. Rows stay in store
-      order (a constant of nanoseconds, `.grok/rules/engine-design.md` § Cost
+      order (a constant of nanoseconds, `.cursor/rules/engine-design.mdc` § Cost
       model). A per-row terrain read at the row's position stays an exempt
       point lookup (owner 2026-10-24). Links slice 35's row-order item and
       slice 88's plane-entry item.
@@ -150,7 +150,7 @@ fixture and grouped by chunk only if they cost there.
       removal. No tuner is merged or removed unless that measurement is shown
       correct and the owner approves the tuner and the reason. Pass: the
       remaining unsettled cases rerun at four times the default pre-measure
-      (`.grok/rules/tests-benchmarks.md`). A still-unsettled tuner is not
+      (`.cursor/rules/tests-benchmarks.mdc`). A still-unsettled tuner is not
       removed from this run.
 - [ ] An inline tuned case matches serial. `pathfinding-link-fold` 1016032768
       ReleaseFast was tuned 13-16% slower than `serial-direct` (every stage

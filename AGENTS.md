@@ -5,13 +5,13 @@
 A 2D game framework on **Zig 0.17** and **SDL3 / SDL_GPU** with a fixed-step
 **60Hz** data-oriented simulation: engine core for a fully simulated,
 multi-world colony simulator (target and the demo's role:
-`.grok/rules/engine-design.md` § Target scale).
+`.cursor/rules/engine-design.mdc` § Target scale).
 
 ## Rules And Docs
 
-- **Rules** live only in `.grok/rules/`, one topic per file
-  (`engine-design.md`). Every rule loads every session. Cite a loaded rule
-  and do not open it again.
+- **Rules** live only in `.cursor/rules/`, one topic per file. Cite a loaded
+  rule and do not open it again. If its text is missing, open
+  `.cursor/rules/<file>.mdc` once.
 - Agent definitions, docs, plans, and reports cite rule files by name
   and never restate them; a plan cites the rule each decision meets, a review
   the rule each standards finding breaks.
@@ -36,7 +36,7 @@ Add code under the owning module: boundaries in `engine-design.md`
 ## Agent Pipeline
 
 Non-trivial Zig design, implementation, review, and debugging goes through the
-`.grok/agents/` specialists (`spawn_subagent`, `subagent_type` = its name); the
+`.cursor/agents/` specialists (`Task`, `subagent_type` = its name); the
 spawn prompt is the child's whole task. Trivial work (a local fix in 1-2 files,
 no design question) may be done inline. The main session coordinates.
 Specialists own the design and the code. It keeps each unit on the agreed
@@ -48,7 +48,7 @@ plan or the landing at the path the handoff names, and the slice item
 those cite. A specialist that is on the item runs until it finishes. Stop
 one only when its diff leaves that item. It calls out a needed direction
 change to the owner and reports.
-Before it starts or continues a unit, it reads `.grok/reports/handoffs.md`.
+Before it starts or continues a unit, it reads `.cursor/reports/handoffs.md`.
 That file names the next unit, the specialist, and the sources. When a unit
 finishes, or a review routes the next one, the main session rewrites the file.
 
@@ -63,7 +63,7 @@ finishes, or a review routes the next one, the main session rewrites the file.
   A stated fix with no plan is the prompt, and that prompt carries the same
   commands and values. Every command it names exercises the changed code.
 - **Review** prompt: the files and the report path.
-- A repeated constraint belongs in `.grok/rules/`.
+- A repeated constraint belongs in `.cursor/rules/`.
 - **Design** (`zig-design-specialist`) for every new slice item, and when
   a design is open or the structure fails the cost model, right before
   implementation. A stated local fix on the landing under review goes
@@ -135,19 +135,17 @@ flags and the bench flags it forwards, and runs nothing. `tools/bench_ab.py
 DW section only when a rule names it.
 Validation cadence and modes: `build-validation.md`.
 
-## Grok Tooling (`.grok/`)
+## Grok Tooling (`.cursor/`)
 
 - Agent names stay stable. Spawn them with `subagent_type` set to that name.
-- A specialist does not receive the `write` tool. It creates a plan, review,
-  or landing with `search_replace` (an empty `old_string` creates the file).
-  The shell does not write those files. `search_tool` and `use_tool` are
-  `zig-debug-specialist` only.
-- Plans, reviews, and landing reports go in `.grok/reports/` (gitignored).
+- A specialist creates a plan, review, or landing with `StrReplace` or
+  `Write`. The shell does not write those files. `GetDynamicTools` and
+  `CallDynamicTool` are `zig-debug-specialist` only.
+- Plans, reviews, and landing reports go in `.cursor/reports/` (gitignored).
   Design writes the plan, review writes the report, and `zig-specialist`
   writes `<topic>-landing.md`, each to the path the prompt names.
 - `tools/bench_ab.py` is the before/after bench (DW § Benchmarks; modes:
   `build-validation.md`; verdicts: `tests-benchmarks.md`). Never revert
   implemented work without the owner.
-- `.grok/hooks/zig-fmt.sh` runs `zig fmt` on each `.zig`/`.zon` file a
-  `search_replace` or `write` just edited (`.grok/hooks/zig-fmt.json`; needs
-  `jq`); it does not replace validation.
+- `.cursor/hooks.json` runs `.cursor/hooks/zig-fmt.sh` (`zig fmt` on each
+  edited `.zig`/`.zon`; needs `jq`). It does not replace validation.
