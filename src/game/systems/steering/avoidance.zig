@@ -1186,11 +1186,14 @@ test "steering movement intents follow movement-row order across ranges" {
     // swap-removes a steered tail into row 0; movement swap-removes this body.
     // The survivors' steering-row order and movement-row order differ.
     const movement_only = try data.createEntity();
+    // Non-zero velocity keeps this body in the advancing prefix so destroying
+    // agents[0] swap-removes it into row 0. A resting tail would leave the last
+    // steered body in row 0, matching steering-row order.
     try data.setMovementBody(movement_only, .{
         .position = .{ .x = 0, .y = 0 },
         .previous_position = .{ .x = 0, .y = 0 },
-        .velocity = .{},
-        .speed = 0,
+        .velocity = .{ .x = 1, .y = 0 },
+        .speed = 1,
     });
     try std.testing.expect(try data.destroyEntity(agents[0]));
     var pathfinding = PathfindingSystem.init(std.testing.allocator);

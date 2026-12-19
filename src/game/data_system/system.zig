@@ -195,9 +195,11 @@ pub const DataSystem = struct {
     }
 
     /// Slot-indexed think-key stamp and inverse index. New slots read as absent. Grow-only.
+    /// The dirty list holds at most one id per slot, so the same count covers it.
     pub fn reserveThinkKeySlots(self: *DataSystem, count: usize) !void {
         try self.think_key_stamp.ensureTotalCapacity(self.allocator, count);
         try self.think_key_pos.ensureTotalCapacity(self.allocator, count);
+        try self.think_key_dirty.ensureTotalCapacity(self.allocator, count);
         if (self.think_key_stamp.items.len < count) {
             const old = self.think_key_stamp.items.len;
             self.think_key_stamp.items.len = count;
@@ -210,6 +212,7 @@ pub const DataSystem = struct {
         }
         std.debug.assert(self.think_key_stamp.capacity >= count);
         std.debug.assert(self.think_key_pos.capacity >= count);
+        std.debug.assert(self.think_key_dirty.capacity >= count);
     }
 
     /// Displaced-row windows for `bodies` movement rows. Grow-only.
@@ -2225,7 +2228,9 @@ test "stagger phases in one cell stay spread when the spawn period shares a fact
     try std.testing.expect(try data.destroyEntity(cell0[0]));
     try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
     const next = try createStaggerBody(&data, 0, 0, 0, true);
-    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, next).?.stagger_phase);
+    // Residues advance; a destroy does not recycle the freed phase. Four holders
+    // already took 0..3, so the next arrival in that cell is 4.
+    try std.testing.expectEqual(@as(u8, 4), data_test_support.simulationMetadata(&data, next).?.stagger_phase);
     try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
 
     try data.setSimulationMetadata(phase1, .{});

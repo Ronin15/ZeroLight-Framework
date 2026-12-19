@@ -375,22 +375,25 @@ pub const SimulationScopeSystem = struct {
         try self.range_tallies.ensureTotalCapacityPrecise(self.allocator, maxRangeCount(capacity, scope_range_alignment_items));
     }
 
-    /// AI-row count: the scope AI lists and the pack buffers at that same count.
-    /// Optional stores longer than AI rows are `reservePackRows`. Grow-only. A count
-    /// at or under `ai_rows_reserved` returns before ensuring. `ai_rows_reserved` is
-    /// assigned only after every ensure succeeds.
+    /// AI-row count: the scope AI lists, pack buffers, and think-order splice scratch
+    /// at that same count. `think_keys` covers the collect bound: two edits per AI row
+    /// plus tree occupancy, and occupancy stays at or under this AI high-water
+    /// (`count * 3`). Optional stores longer than AI rows are `reservePackRows`.
+    /// Grow-only. A count at or under `ai_rows_reserved` returns before ensuring.
+    /// `ai_rows_reserved` is assigned only after every ensure succeeds.
     pub fn reserveAiRows(self: *SimulationScopeSystem, count: usize) !void {
         if (count <= self.ai_rows_reserved) return;
         try self.ai_population_indices.ensureTotalCapacity(self.allocator, count);
         try self.ai_cognition_indices.ensureTotalCapacity(self.allocator, count);
-        try self.think_keys.ensureTotalCapacity(self.allocator, count * 2);
+        try self.think_keys.ensureTotalCapacity(self.allocator, thinkKeysCollectBound(count));
         try self.think_notes.ensureTotalCapacity(self.allocator, count);
         try self.think_place.ensureTotalCapacity(self.allocator, count);
         try self.leaves.ensureTotalCapacity(self.allocator, count);
         try self.branches.ensureTotalCapacity(self.allocator, count);
         try self.ensurePackBuffers(count);
+        try self.reserveThinkSplice(count);
         self.ai_rows_reserved = count;
-        std.debug.assert(self.think_keys.capacity >= self.ai_rows_reserved * 2);
+        std.debug.assert(self.think_keys.capacity >= thinkKeysCollectBound(self.ai_rows_reserved));
         std.debug.assert(self.leaves.capacity >= self.ai_rows_reserved);
         std.debug.assert(self.branches.capacity >= self.ai_rows_reserved);
         std.debug.assert(self.ai_population_indices.capacity >= self.ai_rows_reserved);
@@ -400,6 +403,67 @@ pub const SimulationScopeSystem = struct {
         std.debug.assert(self.stamp_src.capacity >= self.ai_rows_reserved);
         std.debug.assert(self.stamp_src_staging.capacity >= self.ai_rows_reserved);
         std.debug.assert(self.stamp_src_offsets.capacity >= maxRangeCount(self.ai_rows_reserved, think_column_alignment));
+    }
+
+    /// Slot- and body-indexed think-order scratch: seen stamps and line tables.
+    /// `think_place` is reserved to `bodies + slots` as a ceiling only; `collectThinkIds`
+    /// sizes the place list from AI rows. Grow-only. The pipeline's population seam
+    /// re-runs it when slots or bodies grow.
+    pub fn reserveThinkOrder(self: *SimulationScopeSystem, slots: usize, bodies: usize) !void {
+        try self.seen_stamp.ensureTotalCapacity(self.allocator, slots);
+        if (self.seen_stamp.items.len < slots) {
+            const old = self.seen_stamp.items.len;
+            self.seen_stamp.items.len = slots;
+            @memset(self.seen_stamp.items[old..], 0);
+        }
+        const lines = (slots + key_pos_line - 1) / key_pos_line;
+        try self.line_stamp.ensureTotalCapacity(self.allocator, lines);
+        try self.line_count.ensureTotalCapacity(self.allocator, lines);
+        try self.line_owner.ensureTotalCapacity(self.allocator, lines);
+        if (self.line_stamp.items.len < lines) {
+            const old = self.line_stamp.items.len;
+            self.line_stamp.items.len = lines;
+            self.line_count.items.len = lines;
+            self.line_owner.items.len = lines;
+            @memset(self.line_stamp.items[old..], 0);
+        }
+        const place_bound = bodies + slots;
+        try self.think_place.ensureTotalCapacity(self.allocator, place_bound);
+        std.debug.assert(self.seen_stamp.capacity >= slots);
+        std.debug.assert(self.think_place.capacity >= place_bound);
+    }
+
+    /// Drawable dest-count scratch for `run_slots` live runs and `bodies` movers.
+    /// A step can open one new run per mover, so the bound is `run_slots + 2 * bodies`.
+    pub fn reserveDestRuns(self: *SimulationScopeSystem, run_slots: usize, bodies: usize) !void {
+        try self.reserveDestScratch(run_slots + bodies, bodies);
+    }
+
+    // Splice grants, place-range counts, and dense key-pos records for `ai_rows`.
+    fn reserveThinkSplice(self: *SimulationScopeSystem, ai_rows: usize) !void {
+        const edits = ai_rows * 2;
+        const spine = minFanoutSpine(ai_rows + edits);
+        if (edits > 0 and spine > std.math.maxInt(usize) / edits) return error.OutOfMemory;
+        const branches_needed = edits * spine;
+        try self.place_counts.ensureTotalCapacityPrecise(self.allocator, maxRangeCount(@max(ai_rows, 1), think_column_alignment));
+        try self.think_notes.ensureTotalCapacity(self.allocator, ai_rows);
+        try self.edit_scratch.ensureTotalCapacity(self.allocator, edits);
+        try self.leaf_free.ensureTotalCapacity(self.allocator, edits * 2);
+        try self.branch_free.ensureTotalCapacity(self.allocator, branches_needed * 2);
+        try self.leaf_assign.ensureTotalCapacity(self.allocator, edits);
+        try self.branch_assign.ensureTotalCapacity(self.allocator, branches_needed);
+        try self.touched_leaves.ensureTotalCapacity(self.allocator, edits * 2);
+        try self.freed_leaves.ensureTotalCapacity(self.allocator, edits);
+        try self.freed_branches.ensureTotalCapacity(self.allocator, branches_needed);
+        try self.range_nodes.ensureTotalCapacity(self.allocator, maxRangeCount(@max(edits, 1), think_column_alignment));
+        try self.leaves.ensureTotalCapacity(self.allocator, ai_rows + edits);
+        try self.branches.ensureTotalCapacity(self.allocator, ai_rows + branches_needed);
+        const records = edits * key_pos_records_per_edit;
+        try self.key_pos_records.ensureTotalCapacity(self.allocator, records);
+        try self.key_pos_order.ensureTotalCapacity(self.allocator, records);
+        try self.key_pos_windows.ensureTotalCapacity(self.allocator, records);
+        try self.key_pos_spans.ensureTotalCapacity(self.allocator, maxRangeCount(@max(records, 1), key_pos_line));
+        try self.line_ids.ensureTotalCapacity(self.allocator, records);
     }
 
     /// Pack buffers for `count` rows (`pack_stamp`, `pack_holes`, `pack_outside`, and the
@@ -789,17 +853,30 @@ pub const SimulationScopeSystem = struct {
         return slot.ai_agent_index;
     }
 
+    // Two edits per AI row plus occupancy at the AI high-water. Collect still adds the
+    // live occupancy term so the `ai_rows_reserved == 0` destroy path stays covered.
+    fn thinkKeysCollectBound(ai_rows: usize) usize {
+        return ai_rows * 3;
+    }
+
     fn collectThinkIds(self: *SimulationScopeSystem, data: *DataSystem) !void {
         const motion = data.think_motion_rows.items;
         const dirty = data.think_key_dirty.items;
-        const bound = motion.len + dirty.len;
+        // Motion holds every displaced body; only AI rows enter the place list.
+        // A live AI row appends at most one place and later at most two key edits.
+        // A keyed dead id appends one removal, bounded by current tree occupancy.
+        const ai_rows = data.ai_agents.len();
+        const place_bound = @max(ai_rows, self.ai_rows_reserved);
         const place_before = self.think_place.capacity;
-        try self.think_place.ensureTotalCapacity(self.allocator, bound);
-        if (self.think_place.capacity > place_before) self.noteThinkScratchGrow(bound);
+        try self.think_place.ensureTotalCapacity(self.allocator, place_bound);
+        if (self.think_place.capacity > place_before) self.noteThinkScratchGrow(place_bound);
         self.think_place.clearRetainingCapacity();
+        var keyed_removals: usize = 0;
+        for (self.groups) |group| keyed_removals += group.count;
+        const key_bound = place_bound * 2 + keyed_removals;
         const key_before = self.think_keys.capacity;
-        try self.think_keys.ensureTotalCapacity(self.allocator, self.think_keys.items.len + bound);
-        if (self.think_keys.capacity > key_before) self.noteThinkScratchGrow(bound);
+        try self.think_keys.ensureTotalCapacity(self.allocator, key_bound);
+        if (self.think_keys.capacity > key_before) self.noteThinkScratchGrow(key_bound);
         try self.bumpSeenEpoch(data.slots.items.len);
         for (motion) |id| self.considerLiveId(data, id);
         for (dirty) |id| self.considerLiveId(data, id);
@@ -2939,6 +3016,27 @@ fn testThinkGrid() SimulationScopeSystem.ThinkCellGrid {
     return .{ .cell_size = 32, .cells_x = 4096, .cells_y = 4096, .cells_per_chunk = 8 };
 }
 
+// Drop growCapacity slack so a later collect uses the logical think_keys reserve.
+fn dropThinkKeysRounding(sys: *SimulationScopeSystem, allocator: std.mem.Allocator, ai_rows: usize) !void {
+    const limit = SimulationScopeSystem.thinkKeysCollectBound(ai_rows);
+    sys.think_keys.clearRetainingCapacity();
+    if (sys.think_keys.capacity < limit) return;
+    sys.think_keys.deinit(allocator);
+    sys.think_keys = .empty;
+    try sys.think_keys.ensureTotalCapacityPrecise(allocator, limit);
+}
+
+fn fillThreadedGatherFixture(data: *DataSystem, population: usize) !void {
+    for (0..population) |index| {
+        const e = try data.createEntity();
+        try data.setMovementBody(e, .{ .position = .{ .x = @floatFromInt(index), .y = 0 }, .previous_position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(e, .{ .size = .{ .x = 8, .y = 8 } });
+        try data.setAiAgent(e, .{ .active_behavior = if (index % 2 == 0) .pursue else .wander });
+        try data.setWorldLevel(e, @intCast(index % 5));
+        try data.setSimulationMetadata(e, .{ .tier = @fromBackingInt(@intCast(index % 4)), .chunk = .{ .x = @intCast(index % 20), .y = 0 }, .level = @intCast(index % 5), .stagger_phase = 0 });
+    }
+}
+
 fn gatherAiInline(sys: *SimulationScopeSystem, data: *DataSystem, region: ?ActiveRegion) !AiPopulationGatherResult {
     var threads = try inlineThreads();
     defer threads.deinit();
@@ -4496,20 +4594,18 @@ test "after reserve, threaded gathers and tier policy at 32- then 16-item ranges
     // follow `reserveAiRows`. Both run before the failing allocator, with no warm pass.
     const allocator = std.testing.allocator;
 
+    // Each scope system owns think trees through `think_key_pos` on its DataSystem,
+    // so the serial and threaded runs use separate stores with the same fixture.
+    var serial_data = DataSystem.init(allocator);
+    defer serial_data.deinit();
     var data = DataSystem.init(allocator);
     defer data.deinit();
     // Rotating starting tiers (as in the real-worker parity test) so every gather leaves
     // its full-active fast path and the tier policy emits a dense command stream. Not a
     // range multiple, so the last range is a short tail.
     const population = scope_range_alignment_items * 8 + 3;
-    for (0..population) |index| {
-        const e = try data.createEntity();
-        try data.setMovementBody(e, .{ .position = .{ .x = @floatFromInt(index), .y = 0 }, .previous_position = .{ .x = @floatFromInt(index), .y = 0 } });
-        try data.setCollisionBounds(e, .{ .size = .{ .x = 8, .y = 8 } });
-        try data.setAiAgent(e, .{ .active_behavior = if (index % 2 == 0) .pursue else .wander });
-        try data.setWorldLevel(e, @intCast(index % 5));
-        try data.setSimulationMetadata(e, .{ .tier = @fromBackingInt(@intCast(index % 4)), .chunk = .{ .x = @intCast(index % 20), .y = 0 }, .level = @intCast(index % 5), .stagger_phase = 0 });
-    }
+    try fillThreadedGatherFixture(&serial_data, population);
+    try fillThreadedGatherFixture(&data, population);
 
     var threads = try ThreadSystem.init(allocator, std.testing.io, .{ .max_worker_threads = 2 });
     defer threads.deinit();
@@ -4521,17 +4617,17 @@ test "after reserve, threaded gathers and tier policy at 32- then 16-item ranges
     // Inline reference.
     var serial_sys = SimulationScopeSystem.init(allocator);
     defer serial_sys.deinit();
-    const col_serial = (try gatherCollisionInline(&serial_sys, &data)).?;
-    const ai_serial = try gatherAiInline(&serial_sys, &data, ai_region);
+    const col_serial = (try gatherCollisionInline(&serial_sys, &serial_data)).?;
+    const ai_serial = try gatherAiInline(&serial_sys, &serial_data, ai_region);
     // `expectMergedThinkSet` reserves AI rows and can move `ai_population_indices`.
     const halo_serial = try allocator.dupe(u32, ai_serial.population);
     defer allocator.free(halo_serial);
-    try serial_sys.reserveAiRows(data.ai_agents.len());
-    const think_serial = try allocator.dupe(u32, serial_sys.mergeThinkSet(&data, 0));
+    try serial_sys.reserveAiRows(serial_data.ai_agents.len());
+    const think_serial = try allocator.dupe(u32, serial_sys.mergeThinkSet(&serial_data, 0));
     defer allocator.free(think_serial);
     var serial_stream = RangeOutputStream(StructuralCommand).init(allocator);
     defer serial_stream.deinit();
-    try queueTierChangesInline(&serial_sys, &data, visible_region, &serial_stream);
+    try queueTierChangesInline(&serial_sys, &serial_data, visible_region, &serial_stream);
     const tier_serial = serial_stream.mergedItems();
     try std.testing.expect(tier_serial.len > 0);
 
@@ -4539,6 +4635,7 @@ test "after reserve, threaded gathers and tier policy at 32- then 16-item ranges
     defer sys.deinit();
     try sys.reserve(population);
     try sys.reserveAiRows(population);
+    try sys.reserveThinkOrder(data.slots.items.len, population);
     try sys.orderThinkPhases(&data, ai_region, testThinkGrid(), &threads, .{});
     var stream = RangeOutputStream(StructuralCommand).init(allocator);
     defer stream.deinit();
@@ -5116,6 +5213,127 @@ test "think order deletes a displaced entity that was destroyed" {
     try std.testing.expect(thinkLeafOf(&sys, id.index) == null);
     try sys.reserveAiRows(1);
     try std.testing.expectEqual(@as(usize, 0), sys.mergeThinkSet(&data, 0).len);
+}
+
+test "think order removes every destroyed keyed id at the collect key bound" {
+    const allocator = std.testing.allocator;
+    var data = DataSystem.init(allocator);
+    defer data.deinit();
+    const keyed_count = 3;
+    var ids: [keyed_count]EntityId = undefined;
+    for (&ids) |*id| {
+        id.* = try data.createEntity();
+        try data.setMovementBody(id.*, .{
+            .position = .{ .x = 0, .y = 0 },
+            .previous_position = .{ .x = 0, .y = 0 },
+            .velocity = .{ .x = 32, .y = 0 },
+        });
+        try data.setAiAgent(id.*, .{});
+        try data.setSimulationMetadata(id.*, .{ .tier = .cognition, .stagger_phase = 0 });
+    }
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    try sys.orderThinkPhases(&data, null, testThinkGrid(), &threads, .{});
+    var movement = @import("movement.zig").MovementSystem.init();
+    _ = try movement.update(&data, &threads, 1, .{});
+    try std.testing.expectEqual(@as(usize, keyed_count), data.think_motion_rows.items.len);
+    for (ids) |id| try std.testing.expect(try data.destroyEntity(id));
+    try std.testing.expectEqual(@as(usize, 0), data.ai_agents.len());
+    try std.testing.expectEqual(@as(usize, 0), sys.ai_rows_reserved);
+    var keyed_removals: usize = 0;
+    for (sys.groups) |group| keyed_removals += group.count;
+    try std.testing.expectEqual(@as(usize, keyed_count), keyed_removals);
+    // Drop leftover insert capacity. A live-AI-only bound is 0 here and cannot
+    // hold the keyed removals; the collect bound is live places plus occupancy.
+    sys.think_keys.deinit(allocator);
+    sys.think_keys = .empty;
+    const live_places: usize = 0;
+    const key_bound = live_places * 2 + keyed_removals;
+    try std.testing.expectEqual(keyed_count, key_bound);
+    try sys.orderThinkPhases(&data, null, testThinkGrid(), &threads, .{});
+    try std.testing.expect(sys.think_keys.capacity >= key_bound);
+    for (ids) |id| try std.testing.expect(thinkLeafOf(&sys, id.index) == null);
+    try sys.reserveAiRows(1);
+    try std.testing.expectEqual(@as(usize, 0), sys.mergeThinkSet(&data, 0).len);
+}
+
+test "reserveAiRows covers collect think_keys occupancy without capacity rounding" {
+    const allocator = std.testing.allocator;
+    var data = DataSystem.init(allocator);
+    defer data.deinit();
+    // After the first reserve, drop slack to 3 * first. A later reserve of `second`
+    // that still ensures only 2 * second fits in that slack and leaves collect short.
+    const first: usize = 8;
+    const second: usize = 12;
+    for (0..first) |_| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{
+            .position = .{ .x = 8, .y = 8 },
+            .previous_position = .{ .x = 8, .y = 8 },
+        });
+        try data.setAiAgent(entity, .{});
+        try data.setSimulationMetadata(entity, .{ .tier = .cognition, .always_active = true });
+    }
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try data.reserveThinkKeySlots(data.slots.items.len);
+    try data.reserveThinkMotion(data.movement_bodies.len());
+    try sys.reserveThinkOrder(data.slots.items.len, first);
+    try sys.reserveAiRows(first);
+    try std.testing.expectEqual(first, sys.ai_rows_reserved);
+    try dropThinkKeysRounding(&sys, allocator, sys.ai_rows_reserved);
+    var threads = try inlineThreads();
+    defer threads.deinit();
+    try sys.orderThinkPhases(&data, null, testThinkGrid(), &threads, .{});
+    var keyed: usize = 0;
+    for (sys.groups) |group| keyed += group.count;
+    try std.testing.expectEqual(first, keyed);
+
+    for (0..second - first) |_| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{
+            .position = .{ .x = 16, .y = 16 },
+            .previous_position = .{ .x = 16, .y = 16 },
+        });
+        try data.setAiAgent(entity, .{});
+        try data.setSimulationMetadata(entity, .{ .tier = .cognition, .always_active = true });
+    }
+    try data.reserveThinkKeySlots(data.slots.items.len);
+    try data.reserveThinkMotion(data.movement_bodies.len());
+    try sys.reserveThinkOrder(data.slots.items.len, second);
+    try sys.reserveAiRows(second);
+    try std.testing.expectEqual(second, sys.ai_rows_reserved);
+    try dropThinkKeysRounding(&sys, allocator, sys.ai_rows_reserved);
+
+    const place_bound = @max(data.ai_agents.len(), sys.ai_rows_reserved);
+    var occupancy: usize = 0;
+    for (sys.groups) |group| occupancy += group.count;
+    const collect_bound = place_bound * 2 + occupancy;
+    try std.testing.expectEqual(first, occupancy);
+    try std.testing.expectEqual(second * 2 + first, collect_bound);
+    try std.testing.expect(collect_bound > first * 2);
+    try std.testing.expect(collect_bound <= SimulationScopeSystem.thinkKeysCollectBound(sys.ai_rows_reserved));
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    const failing_allocator = failing.allocator();
+    const saved_data = data.allocator;
+    const saved_sys = sys.allocator;
+    const saved_threads = threads.allocator;
+    data.allocator = failing_allocator;
+    sys.allocator = failing_allocator;
+    threads.allocator = failing_allocator;
+    defer {
+        data.allocator = saved_data;
+        sys.allocator = saved_sys;
+        threads.allocator = saved_threads;
+    }
+    try sys.orderThinkPhases(&data, null, testThinkGrid(), &threads, .{});
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    var keyed_after: usize = 0;
+    for (sys.groups) |group| keyed_after += group.count;
+    try std.testing.expectEqual(second, keyed_after);
 }
 
 test "think order splices a displaced id after its movement row moves" {

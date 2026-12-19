@@ -3834,7 +3834,8 @@ test "collision warm fill reads packed columns not the stores" {
 
 test "collision unresolved fill slots stay empty across threads" {
     const input_count = collision_range_alignment_items * 4 + 1;
-    // Inside a full lane group, inside a later range, and the one-slot tail range.
+    // Creation indices of the three bodiless rows. After the allowing-prefix
+    // partition they occupy `dynamic_ids[colliding..]`: slots 62-64 at this fixture.
     const bare_slots = [_]usize{ 1, 20, input_count - 1 };
     var data = DataSystem.init(std.testing.allocator);
     defer data.deinit();
@@ -3887,15 +3888,18 @@ test "collision unresolved fill slots stay empty across threads" {
 
     const columns = FillColumns.of(serial.fill_inputs.slice());
     const proxies = ConstProxyColumns.of(serial.proxies.slice());
-    for (bare_slots) |slot| try expectUnresolvedFillSlot(columns, proxies, slot);
+    // Bodiless bounds stay dormant, so they sit in the suffix of `dynamic_ids`.
+    const colliding = data.collision_bounds.colliding;
+    try std.testing.expectEqual(input_count - bare_slots.len, colliding);
+    for (colliding..input_count) |slot| try expectUnresolvedFillSlot(columns, proxies, slot);
     for ([_]*const CollisionSystem{ &serial, &threaded }) |system| {
         for (system.keys.items[0..serial_again.entry_count]) |entry| {
-            for (bare_slots) |bare| try std.testing.expect(entry.slot != bare);
+            try std.testing.expect(entry.slot < colliding);
         }
     }
-    // Cold order: slot 0 is still input 0 after the move. Slot 21 is the live row after the bare at 20.
+    // Cold order: slot 0 is still the first allowing input after the move.
     try std.testing.expectEqual(@as(u32, 0), proxies.source[0]);
-    try std.testing.expectEqual(@as(u32, 1), proxies.source[bare_slots[0]]);
+    try std.testing.expectEqual(@as(u32, @intCast(colliding)), proxies.source[colliding]);
     try std.testing.expectEqual(@as(f32, 50), columns.x[0]);
     try std.testing.expectEqual(@as(f32, 2), columns.y[0]);
     try std.testing.expectEqual(@as(u32, 1), columns.filled[0]);
@@ -3906,8 +3910,7 @@ test "collision unresolved fill slots stay empty across threads" {
     try std.testing.expectEqual(@as(f32, 1.5), proxies.velocity_x[0]);
     try std.testing.expectEqual(@as(f32, -2), proxies.velocity_y[0]);
     try std.testing.expect(proxies.entity[0].isValid());
-    try std.testing.expectEqual(@as(f32, 21 * 8 + 50), columns.x[21]);
-    try std.testing.expectEqual(@as(f32, 21 * 8 + 50), proxies.min_x[21]);
+    try std.testing.expectEqual(@as(u32, 1), columns.filled[colliding - 1]);
 }
 
 test "warm and cold steps write identical contacts" {

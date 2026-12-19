@@ -1001,6 +1001,8 @@ pub const SimulationPipeline = struct {
         try scope.reserve(population);
         try scope.reserveAiRows(rows.ai_agents);
         try scope.reservePackRows(rows.packScratchRows());
+        try scope.reserveThinkOrder(data.slots.items.len, population);
+        try scope.reserveDestRuns(data.movement_bodies.runs.items.len, population);
         var spatial_index = SpatialIndexSystem.init(allocator);
         errdefer spatial_index.deinit();
         try spatial_index.reserve(rows.ai_agents);
@@ -1217,8 +1219,9 @@ pub const SimulationPipeline = struct {
         };
     }
 
-    /// Population growth seam, on main after the structural commit: O(1) unless a
-    /// tracked capacity is short, then grows it. The only growth point; grow-only,
+    /// Population growth seam, on main after the structural commit. The fast path is
+    /// O(1) when tracked capacities and the slot/run think scratch already cover the
+    /// committed counts; otherwise it grows. The only growth point; grow-only,
     /// sized from committed row counts, so capacity never changes behavior. After an
     /// error the tracked values are restored and the next seam retries.
     pub fn syncPopulationCapacity(
@@ -1228,6 +1231,11 @@ pub const SimulationPipeline = struct {
     ) !PopulationSyncStats {
         const rows = data.populationRowCounts();
         const population = rows.population();
+        // Slot-indexed think scratch follows live slots, which can grow inside the
+        // tracked body cap. Top it up even when no counted capacity is short.
+        try data.reserveThinkKeySlots(data.slots.items.len);
+        try self.scope.reserveThinkOrder(data.slots.items.len, @max(population, self.movement_body_capacity));
+        try self.scope.reserveDestRuns(data.movement_bodies.runs.items.len, @max(population, self.movement_body_capacity));
         if (population <= self.movement_body_capacity and
             rows.ai_agents <= self.navigation_intent_capacity and
             rows.steering_agents <= self.steering_stream_capacity and
@@ -1308,6 +1316,9 @@ pub const SimulationPipeline = struct {
         }
         if (pack != old_pack) try self.scope.reservePackRows(pack);
         if (navigation != old_navigation or memory != old_memory) try self.ai_memory.reserve(navigation, memory);
+        try data.reserveThinkKeySlots(data.slots.items.len);
+        try self.scope.reserveThinkOrder(data.slots.items.len, body);
+        try self.scope.reserveDestRuns(data.movement_bodies.runs.items.len, body);
 
         self.movement_body_capacity = body;
         self.navigation_intent_capacity = navigation;
@@ -1457,7 +1468,8 @@ pub const SimulationPipeline = struct {
         };
         self.captureStaticColliderChanges(frame);
         // Population growth seam: the nav reaction and the next step see grown capacities.
-        // O(1) when the committed rows fit the tracked capacities.
+        // O(1) when tracked capacities and the slot/run think scratch already cover the
+        // committed counts.
         const population_sync = self.syncPopulationCapacity(frame, data);
         const collider_sync = self.syncStaticColliders(frame, data, thread_system);
         const nav_update = if (population_sync) |_|
