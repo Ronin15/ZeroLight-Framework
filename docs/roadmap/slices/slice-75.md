@@ -134,7 +134,7 @@ Scope comes from one camera and puts far entities to sleep.
       (`movement.zig:55`, `systems/simulation_scope.zig:576`). Failure scenario: items
       and resource nodes at rest raise every step's cost (measured above).
       Pass: `production-step` flat in inert rows. Collision's share is
-      the item below; render collect's is [87](slice-87.md).
+      the item below; render collect's is [87](../archive/slice-87.md).
       Landed: an at-rest row is the suffix past `advancing`. Movement, tier
       policy, chunk derive, the world gate, and plane entry dispatch that
       prefix. Measured (Debug, `x86_64_v2`, tuned, `settled=no`, so the step

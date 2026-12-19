@@ -208,10 +208,9 @@ the [archive](framework-implementation-slices-archive.md).
 | [**78**](roadmap/slices/slice-78.md) | Not started | Comptime Assessment — independent |
 | [**79**](roadmap/slices/slice-79.md) | Not started | Fixed-Step Input Edges, Frame-Time Snapping, And TimeLoop Cap Invariant — independent |
 | [**80**](roadmap/slices/slice-80.md) | Not started | Observer And Optional Player Character — before 75 and 74 bind the observer |
-| [**87**](roadmap/slices/slice-87.md) | Programming landed | Render Collect By Visible Chunks — Vulkan `gpu-smoke` passed; other machines are not a gate |
 | [**89**](roadmap/slices/slice-89.md) | Programming landed; four items recorded | Thread-System Batch Follow-Ups And The World Gate Under The Rules — after the core-branch review work (`f4c4844`); four items stay recorded |
 
-**Recently settled (archive only):** 88, 85, 86, 90, 84, 83, 82, 81, 37, 48, 47, 45, 40, 39, 41, 32, 8, 18–25E, 26–31, 34, 36 (plus 0–7, 9–17).
+**Recently settled (archive only):** 87, 88, 85, 86, 90, 84, 83, 82, 81, 37, 48, 47, 45, 40, 39, 41, 32, 8, 18–25E, 26–31, 34, 36 (plus 0–7, 9–17).
 
 **Benches:** `.cursor/rules/tests-benchmarks.mdc`. `production-step` (extended by Slice 52C with CPU render prep, a state digest,
 and a NaN count) tracks the full fixed step's scaling shape across commits; 66E
@@ -286,7 +285,7 @@ roadmap flow (Suggested Order) resumes after the AI branch.
    commit, then tile gate
    ([35](roadmap/slices/slice-35.md)'s `world_gate` items, closed: rows stay in
    store order) →
-   [87](roadmap/slices/slice-87.md) programming landed (collect, backend, and
+   [87](roadmap/archive/slice-87.md) landed (archived; collect, backend, and
    subsystem; Vulkan `gpu-smoke` passed, other machines are not a gate), then
    [88](roadmap/archive/slice-88.md) landed (the `production-step` comparison is accepted) →
    inert rows (75's movement, tiers, and collision) → [75](roadmap/slices/slice-75.md)'s tier mechanics. The render
@@ -458,7 +457,7 @@ order.
 7. **86** Collision Subsystem Pass — landed (archived), after 83, 84, 89, and 90.
 8. **85** Steering On The Shared Neighbor Index — landed (archived), after 84 and 86.
 8a. **35's `world_gate` items** — closed on `core_systems2` (the rest of 35 is line 22).
-9. **87** Render Collect By Visible Chunks — programming landed (core-systems branch). Vulkan `gpu-smoke` passed; other machines are not a gate.
+9. **87** Render Collect By Visible Chunks — landed (archived). Vulkan `gpu-smoke` passed; other machines are not a gate.
 9a. **88** DataSystem, Step Contracts, Pipeline, And Core Kernels Pass — landed (archived). The `production-step` comparison is accepted (after 87).
 9b. **Inert rows** (75's movement, tier-scan, and collision items), then **75's tier mechanics** — after 88 (core-systems branch; the rest of 75 is line 14). Collision's share moved from 86.
 9c. **87's render backend pass** — landed with the slice checklist. It does not wait on 9b.

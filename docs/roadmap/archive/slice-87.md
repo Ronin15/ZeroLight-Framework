@@ -1,6 +1,6 @@
 ## Slice 87: Render Collect By Visible Chunks
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 83](../archive/slice-83.md) (sprite-prep tuner), [Slice 85](../archive/slice-85.md) and [Slice 35](slice-35.md)'s `world_gate` items (branch order) · Track: standalone (engine core; [Engine-Core Overhaul](../../framework-implementation-slices.md#engine-core-overhaul))
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 83](slice-83.md) (sprite-prep tuner), [Slice 85](slice-85.md) and [Slice 35](../slices/slice-35.md)'s `world_gate` items (branch order) · Track: standalone (engine core; [Engine-Core Overhaul](../../framework-implementation-slices.md#engine-core-overhaul))
 
 **Status: programming landed. Acceptance met on this machine.**
 `verify` passes. `gpu-smoke` passed on Vulkan. Owner 2026-10-30: that run
