@@ -220,6 +220,10 @@ pub const SimulationScopeSystem = struct {
     think_pack_retie_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     think_pack_hole_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     optional_retie_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
+    // Stamp place, stamp sort, and the stamp-column write are different jobs.
+    stamp_src_place_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
+    stamp_src_sort_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
+    think_pack_stamp_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     /// Edit scratch. Length is the edits of one order, not the AI row count.
     think_keys: std.ArrayList(ThinkEdit) = .empty,
     think_notes: std.ArrayList(PlaceNote) = .empty,
@@ -259,6 +263,11 @@ pub const SimulationScopeSystem = struct {
     /// appends outside indexes after the moved destinations.
     move_dest: IndexList = .empty,
     move_source: IndexList = .empty,
+    /// In-prefix moved sources collected in pack-range windows, then compacted and
+    /// band-sorted so each stamp range writes only its `pack_stamp` slots.
+    stamp_src: IndexList = .empty,
+    stamp_src_staging: std.ArrayList(u32) = .empty,
+    stamp_src_offsets: SlotList(banded_sort.BandOffsets) = .empty,
     perception_pack: IndexList = .empty,
     memory_pack: IndexList = .empty,
     affect_pack: IndexList = .empty,
@@ -302,6 +311,9 @@ pub const SimulationScopeSystem = struct {
             .think_pack_retie_tuner = AdaptiveWorkTuner.init(.{}),
             .think_pack_hole_tuner = AdaptiveWorkTuner.init(.{}),
             .optional_retie_tuner = AdaptiveWorkTuner.init(.{}),
+            .stamp_src_place_tuner = AdaptiveWorkTuner.init(.{}),
+            .stamp_src_sort_tuner = AdaptiveWorkTuner.init(.{}),
+            .think_pack_stamp_tuner = AdaptiveWorkTuner.init(.{}),
         };
     }
 
@@ -311,6 +323,9 @@ pub const SimulationScopeSystem = struct {
         self.affect_pack.deinit(self.allocator);
         self.memory_pack.deinit(self.allocator);
         self.perception_pack.deinit(self.allocator);
+        self.stamp_src_offsets.deinit(self.allocator);
+        self.stamp_src_staging.deinit(self.allocator);
+        self.stamp_src.deinit(self.allocator);
         self.move_source.deinit(self.allocator);
         self.move_dest.deinit(self.allocator);
         self.pack_outside.deinit(self.allocator);
@@ -382,6 +397,9 @@ pub const SimulationScopeSystem = struct {
         std.debug.assert(self.ai_cognition_indices.capacity >= self.ai_rows_reserved);
         std.debug.assert(self.pack_stamp.capacity >= self.ai_rows_reserved);
         std.debug.assert(self.move_dest.capacity >= moveIndexSlots(self.ai_rows_reserved));
+        std.debug.assert(self.stamp_src.capacity >= self.ai_rows_reserved);
+        std.debug.assert(self.stamp_src_staging.capacity >= self.ai_rows_reserved);
+        std.debug.assert(self.stamp_src_offsets.capacity >= maxRangeCount(self.ai_rows_reserved, think_column_alignment));
     }
 
     /// Pack buffers for `count` rows (`pack_stamp`, `pack_holes`, `pack_outside`, and the
@@ -400,6 +418,9 @@ pub const SimulationScopeSystem = struct {
         std.debug.assert(self.affect_pack.capacity >= self.pack_rows_reserved);
         std.debug.assert(self.move_dest.capacity >= moveIndexSlots(self.pack_rows_reserved));
         std.debug.assert(self.pack_range_counts.capacity >= maxRangeCount(self.pack_rows_reserved, think_column_alignment));
+        std.debug.assert(self.stamp_src.capacity >= self.pack_rows_reserved);
+        std.debug.assert(self.stamp_src_staging.capacity >= self.pack_rows_reserved);
+        std.debug.assert(self.stamp_src_offsets.capacity >= maxRangeCount(self.pack_rows_reserved, think_column_alignment));
     }
 
     // Pack buffers only. Halo, cognition, think keys, and `think_offsets` stay put. No grow note.
@@ -666,7 +687,7 @@ pub const SimulationScopeSystem = struct {
         const items_per_range = rounds.selection.?.items_per_range;
         const pack_ranges = rounds.selection.?.range_count;
         self.growStamp(data.ai_agents.len());
-        const stamp = self.bumpStamp();
+        _ = self.bumpStamp();
         self.prepareAiPackWindows(n, pack_ranges);
         const movement = data.movementBodySliceConst();
         var copy_job = ThinkPackJob{
@@ -674,10 +695,9 @@ pub const SimulationScopeSystem = struct {
             .perm = self.ai_cognition_indices.items,
             .items_per_range = items_per_range,
             .prefix = @intCast(n),
-            .stamp = self.pack_stamp.items,
-            .stamp_id = stamp,
             .move_dest = self.move_dest.items,
             .move_source = self.move_source.items,
+            .stamp_src = self.stamp_src.items,
             .perception = self.perception_pack.items,
             .memory = self.memory_pack.items,
             .affect = self.affect_pack.items,
@@ -719,6 +739,9 @@ pub const SimulationScopeSystem = struct {
     fn ensureMoveScratch(self: *SimulationScopeSystem, count: usize) !void {
         try self.move_dest.ensureTotalCapacity(self.allocator, moveIndexSlots(count));
         try self.move_source.ensureTotalCapacity(self.allocator, count);
+        try self.stamp_src.ensureTotalCapacity(self.allocator, count);
+        try self.stamp_src_staging.ensureTotalCapacity(self.allocator, count);
+        try self.stamp_src_offsets.ensureTotalCapacityPrecise(self.allocator, maxRangeCount(count, think_column_alignment));
         try self.perception_pack.ensureTotalCapacity(self.allocator, count);
         try self.memory_pack.ensureTotalCapacity(self.allocator, count);
         try self.affect_pack.ensureTotalCapacity(self.allocator, count);
@@ -1285,11 +1308,13 @@ pub const SimulationScopeSystem = struct {
         const counts = self.pack_range_counts.items[0..copy_ranges];
         compactCounted(&self.move_dest, counts, items_per_range, .moves);
         compactCounted(&self.move_source, counts, items_per_range, .moves);
+        compactCounted(&self.stamp_src, counts, items_per_range, .stamp_src);
         compactPairedPrefix(&self.perception_pack, counts, items_per_range, .perception, .perception_only, &self.pack_holes);
         compactPairedPrefix(&self.memory_pack, counts, items_per_range, .memory, .memory_only, &self.pack_holes);
         compactCounted(&self.affect_pack, counts, items_per_range, .affect);
         const moves = self.move_dest.items.len;
         if (moves != 0) {
+            try self.writePackedStamps(side, n);
             self.filterHoles(side, moves, @intCast(n));
             std.debug.assert(self.pack_holes.items.len == self.pack_outside.items.len);
             if (self.pack_holes.items.len > 0) {
@@ -1331,6 +1356,7 @@ pub const SimulationScopeSystem = struct {
         self.setPackRangeCount(ranges);
         setIndexLen(&self.move_dest, n);
         setIndexLen(&self.move_source, n);
+        setIndexLen(&self.stamp_src, n);
         setIndexLen(&self.perception_pack, n);
         setIndexLen(&self.memory_pack, n);
         setIndexLen(&self.affect_pack, n);
@@ -1340,6 +1366,7 @@ pub const SimulationScopeSystem = struct {
         self.setPackRangeCount(ranges);
         setIndexLen(&self.move_dest, n);
         setIndexLen(&self.move_source, n);
+        setIndexLen(&self.stamp_src, n);
     }
 
     fn prepareHoleWindows(self: *SimulationScopeSystem, n: usize, ranges: usize) void {
@@ -1407,6 +1434,55 @@ pub const SimulationScopeSystem = struct {
         _ = hole.finish(moves);
     }
 
+    fn writePackedStamps(self: *SimulationScopeSystem, side: *ThinkPackSide, prefix: usize) !void {
+        if (self.stamp_src.items.len == 0) return;
+        if (self.stamp_src.items.len > 1) {
+            const segments = [_][]const u32{self.stamp_src.items};
+            const starts = [_]usize{0};
+            _ = try StampSrcSort.sortSegments(
+                self.allocator,
+                Dispatch.init(side.thread_system, &self.stamp_src_place_tuner, .{
+                    .items_per_range = side.config.items_per_range,
+                    .batches_per_participant = side.config.batches_per_participant,
+                    .max_worker_threads = side.config.max_worker_threads,
+                    .adaptive = side.config.adaptive,
+                }),
+                Dispatch.init(side.thread_system, &self.stamp_src_sort_tuner, .{
+                    .items_per_range = side.config.items_per_range,
+                    .batches_per_participant = side.config.batches_per_participant,
+                    .max_worker_threads = side.config.max_worker_threads,
+                    .adaptive = side.config.adaptive,
+                }),
+                &segments,
+                &starts,
+                think_column_alignment,
+                &self.stamp_src_staging,
+                &self.stamp_src_offsets,
+                self.stamp_src.items,
+            );
+        }
+        std.debug.assert(prefix <= self.pack_stamp.items.len);
+        var rounds = RoundDispatch.beginAligned(Dispatch.init(side.thread_system, &self.think_pack_stamp_tuner, .{
+            .items_per_range = side.config.items_per_range,
+            .batches_per_participant = side.config.batches_per_participant,
+            .max_worker_threads = side.config.max_worker_threads,
+            .adaptive = side.config.adaptive,
+        }), prefix, think_column_alignment);
+        const items_per_range = rounds.selection.?.items_per_range;
+        var job = StampWriteJob{
+            .stamp_src = self.stamp_src.items,
+            .stamp = self.pack_stamp.items,
+            .stamp_id = self.pack_stamp_id,
+            .prefix = @intCast(prefix),
+            .items_per_range = items_per_range,
+            .range_count = rangeCount(prefix, items_per_range),
+        };
+        var actual: usize = 0;
+        rounds.run(prefix, &job, &actual, stampWriteJob);
+        std.debug.assert(actual == job.range_count);
+        _ = rounds.finish(prefix);
+    }
+
     fn appendRetieOutside(self: *SimulationScopeSystem) void {
         const outside = self.pack_outside.items.len;
         if (outside == 0) return;
@@ -1470,7 +1546,7 @@ pub const SimulationScopeSystem = struct {
         try self.ensurePackBuffers(pack_count);
         if (self.pack_stamp.capacity > stamp_before or self.move_dest.capacity > move_before) self.noteThinkScratchGrow(pack_count);
         self.growStamp(store_len);
-        const stamp = self.bumpStamp();
+        _ = self.bumpStamp();
         const perm = switch (column) {
             .perception => self.perception_pack.items,
             .memory => self.memory_pack.items,
@@ -1493,10 +1569,9 @@ pub const SimulationScopeSystem = struct {
             .perm = perm,
             .items_per_range = items_per_range,
             .prefix = @intCast(listed),
-            .stamp = self.pack_stamp.items,
-            .stamp_id = stamp,
             .move_dest = self.move_dest.items,
             .move_source = self.move_source.items,
+            .stamp_src = self.stamp_src.items,
             .counts = self.pack_range_counts.items,
         };
         const actual = copy.dispatch(listed, &image, optionalPackJob);
@@ -1504,8 +1579,10 @@ pub const SimulationScopeSystem = struct {
         const counts = self.pack_range_counts.items[0..actual];
         compactCounted(&self.move_dest, counts, items_per_range, .moves);
         compactCounted(&self.move_source, counts, items_per_range, .moves);
+        compactCounted(&self.stamp_src, counts, items_per_range, .stamp_src);
         const move_count = self.move_dest.items.len;
         if (move_count != 0) {
+            try self.writePackedStamps(side, listed);
             self.filterHoles(side, move_count, @intCast(listed));
             std.debug.assert(self.pack_holes.items.len == self.pack_outside.items.len);
             if (self.pack_holes.items.len > 0) {
@@ -2059,6 +2136,7 @@ const BandMoveSlot = struct {
 
 const PackWindowCounts = struct {
     moves: u32 = 0,
+    stamp_src: u32 = 0,
     perception: u32 = 0,
     memory: u32 = 0,
     affect: u32 = 0,
@@ -2068,11 +2146,12 @@ const PackWindowCounts = struct {
 
 const PackWindowCountSlot = PaddedSlot(PackWindowCounts);
 
-const CountField = enum { moves, perception, memory, affect, perception_only, memory_only };
+const CountField = enum { moves, stamp_src, perception, memory, affect, perception_only, memory_only };
 
 fn countField(counts: PackWindowCounts, field: CountField) usize {
     return switch (field) {
         .moves => counts.moves,
+        .stamp_src => counts.stamp_src,
         .perception => counts.perception,
         .memory => counts.memory,
         .affect => counts.affect,
@@ -2139,6 +2218,42 @@ fn aiRetieJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
     const job: *AiRetieJob = @ptrCast(@alignCast(context));
     assertRangeWindow(range, job.items_per_range, job.range_count, job.indices.len);
     job.data.retieAiIndices(job.indices[range.start..range.end]);
+}
+
+const StampSrcSort = banded_sort.BandedSort(u32, stampSrcKey);
+
+fn stampSrcKey(source: u32) u32 {
+    return source;
+}
+
+fn stampSourceBefore(range_start: u32, source: u32) bool {
+    return source < range_start;
+}
+
+const StampWriteJob = struct {
+    stamp_src: []const u32,
+    stamp: []u32,
+    stamp_id: u32,
+    prefix: u32,
+    items_per_range: usize,
+    range_count: usize,
+};
+
+fn stampWriteJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
+    const job: *StampWriteJob = @ptrCast(@alignCast(context));
+    std.debug.assert(range.index < job.range_count);
+    std.debug.assert(range.start == range.index * job.items_per_range);
+    std.debug.assert(range.start <= range.end);
+    std.debug.assert(range.end <= job.prefix);
+    std.debug.assert(job.prefix <= job.stamp.len);
+    const range_start: u32 = @intCast(range.start);
+    const range_end: u32 = @intCast(range.end);
+    var i = std.sort.partitionPoint(u32, job.stamp_src, range_start, stampSourceBefore);
+    while (i < job.stamp_src.len and job.stamp_src[i] < range_end) : (i += 1) {
+        const source = job.stamp_src[i];
+        std.debug.assert(source >= range_start);
+        job.stamp[source] = job.stamp_id;
+    }
 }
 
 const ThinkHoleJob = struct {
@@ -2547,10 +2662,9 @@ const ThinkPackJob = struct {
     perm: []u32,
     items_per_range: usize,
     prefix: u32,
-    stamp: []u32,
-    stamp_id: u32,
     move_dest: []u32,
     move_source: []u32,
+    stamp_src: []u32,
     perception: []u32,
     memory: []u32,
     affect: []u32,
@@ -2565,6 +2679,7 @@ fn thinkPackJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
     const job: *ThinkPackJob = @ptrCast(@alignCast(context));
     assertRangeWindow(range, job.items_per_range, job.counts.len, job.perm.len);
     std.debug.assert(range.end <= job.move_dest.len and range.end <= job.move_source.len);
+    std.debug.assert(range.end <= job.stamp_src.len);
     std.debug.assert(range.end <= job.perception.len and range.end <= job.memory.len and range.end <= job.affect.len);
     job.agents.writeOrderImage(range.start, range.end, job.perm);
     const image = job.agents.order_image.slice();
@@ -2579,6 +2694,7 @@ fn thinkPackJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
     std.debug.assert(range.end <= perception_row.len and range.end <= memory_row.len and range.end <= affect_row.len);
     const base = range.start;
     var moves: u32 = 0;
+    var stamp_n: u32 = 0;
     var paired: u32 = 0;
     var perception_only: u32 = 0;
     var memory_only: u32 = 0;
@@ -2591,7 +2707,10 @@ fn thinkPackJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
             job.move_dest[base + moves] = at;
             job.move_source[base + moves] = source;
             moves += 1;
-            if (source < job.prefix) job.stamp[source] = job.stamp_id;
+            if (source < job.prefix) {
+                job.stamp_src[base + stamp_n] = source;
+                stamp_n += 1;
+            }
         }
         const perception = perception_row[k];
         const memory = memory_row[k];
@@ -2644,6 +2763,7 @@ fn thinkPackJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
     }
     job.counts[range.index].value = .{
         .moves = moves,
+        .stamp_src = stamp_n,
         .perception = paired,
         .memory = paired,
         .affect = affect,
@@ -2689,10 +2809,9 @@ const OptionalPackJob = struct {
     outside: []const u32 = &.{},
     items_per_range: usize,
     prefix: u32 = 0,
-    stamp: []u32 = &.{},
-    stamp_id: u32 = 0,
     move_dest: []u32 = &.{},
     move_source: []u32 = &.{},
+    stamp_src: []u32 = &.{},
     counts: []PackWindowCountSlot = &.{},
 };
 
@@ -2704,6 +2823,7 @@ fn optionalPackJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void 
         .to_image => {
             assertRangeWindow(range, job.items_per_range, job.counts.len, job.perm.len);
             std.debug.assert(range.end <= job.move_dest.len and range.end <= job.move_source.len);
+            std.debug.assert(range.end <= job.stamp_src.len);
             switch (job.column) {
                 .perception => job.data.ai_perceptions.copyToPack(range.start, range.end, job.perm),
                 .memory => job.data.ai_memories.copyToPack(range.start, range.end, job.perm),
@@ -2711,6 +2831,7 @@ fn optionalPackJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void 
             }
             const base = range.start;
             var moves: u32 = 0;
+            var stamp_n: u32 = 0;
             for (range.start..range.end) |k| {
                 const at: u32 = @intCast(k);
                 const source = job.perm[k];
@@ -2718,10 +2839,13 @@ fn optionalPackJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void 
                     job.move_dest[base + moves] = at;
                     job.move_source[base + moves] = source;
                     moves += 1;
-                    if (source < job.prefix) job.stamp[source] = job.stamp_id;
+                    if (source < job.prefix) {
+                        job.stamp_src[base + stamp_n] = source;
+                        stamp_n += 1;
+                    }
                 }
             }
-            job.counts[range.index].value = .{ .moves = moves };
+            job.counts[range.index].value = .{ .moves = moves, .stamp_src = stamp_n };
         },
         .scatter => {
             std.debug.assert(range.end <= job.holes.len and range.end <= job.outside.len);
@@ -5298,6 +5422,63 @@ test "threaded think order retie matches serial" {
     for (threaded_sys.ai_cognition_indices.items, 0..) |index, k| try std.testing.expectEqual(@as(u32, @intCast(k)), index);
 }
 
+test "threaded think pack stamp writes match serial" {
+    const allocator = std.testing.allocator;
+    var serial_data = DataSystem.init(allocator);
+    defer serial_data.deinit();
+    var threaded_data = DataSystem.init(allocator);
+    defer threaded_data.deinit();
+    const span: usize = think_column_alignment + 1;
+    for (0..span) |_| {
+        const serial_entity = try serial_data.createEntity();
+        try serial_data.setAiAgent(serial_entity, .{});
+        const threaded_entity = try threaded_data.createEntity();
+        try threaded_data.setAiAgent(threaded_entity, .{});
+    }
+    var serial_sys = SimulationScopeSystem.init(allocator);
+    defer serial_sys.deinit();
+    var threaded_sys = SimulationScopeSystem.init(allocator);
+    defer threaded_sys.deinit();
+    try serial_sys.ai_cognition_indices.ensureTotalCapacity(allocator, span);
+    try threaded_sys.ai_cognition_indices.ensureTotalCapacity(allocator, span);
+    serial_sys.ai_cognition_indices.items.len = span;
+    threaded_sys.ai_cognition_indices.items.len = span;
+    for (serial_sys.ai_cognition_indices.items, threaded_sys.ai_cognition_indices.items, 0..) |*serial_row, *threaded_row, k| {
+        serial_row.* = @intCast(k);
+        threaded_row.* = @intCast(k);
+    }
+    serial_sys.ai_cognition_indices.items[0] = @intCast(span - 1);
+    serial_sys.ai_cognition_indices.items[span - 1] = 0;
+    threaded_sys.ai_cognition_indices.items[0] = @intCast(span - 1);
+    threaded_sys.ai_cognition_indices.items[span - 1] = 0;
+    var inline_threads = try inlineThreads();
+    defer inline_threads.deinit();
+    var workers = try ThreadSystem.init(allocator, std.testing.io, .{ .max_worker_threads = 2 });
+    defer workers.deinit();
+    try serial_sys.packThinkSpan(&serial_data, &inline_threads, .{ .max_worker_threads = 0 });
+    try threaded_sys.packThinkSpan(&threaded_data, &workers, .{
+        .items_per_range = think_column_alignment,
+        .max_worker_threads = 2,
+        .adaptive = false,
+    });
+    try std.testing.expectEqual(@as(usize, 65), serial_sys.ai_cognition_indices.items.len);
+    try std.testing.expectEqual(@as(usize, 65), threaded_sys.ai_cognition_indices.items.len);
+    for (serial_sys.ai_cognition_indices.items, 0..) |index, k| try std.testing.expectEqual(@as(u32, @intCast(k)), index);
+    for (threaded_sys.ai_cognition_indices.items, 0..) |index, k| try std.testing.expectEqual(@as(u32, @intCast(k)), index);
+    try std.testing.expectEqualSlices(EntityId, serial_data.aiAgentSliceConst().entities, threaded_data.aiAgentSliceConst().entities);
+    try std.testing.expectEqualSlices(u32, serial_sys.pack_stamp.items[0..65], threaded_sys.pack_stamp.items[0..65]);
+    const moved = [_]u32{ 0, 64 };
+    for (moved) |source| {
+        try std.testing.expectEqual(serial_sys.pack_stamp_id, serial_sys.pack_stamp.items[source]);
+        try std.testing.expectEqual(threaded_sys.pack_stamp_id, threaded_sys.pack_stamp.items[source]);
+    }
+    try std.testing.expect(serial_sys.pack_stamp.items[1] != serial_sys.pack_stamp_id);
+    try std.testing.expect(threaded_sys.pack_stamp.items[1] != threaded_sys.pack_stamp_id);
+    // Compacted pack-range windows hold `{64, 0}`; the stamp write sorts them.
+    try std.testing.expectEqualSlices(u32, &.{ 0, 64 }, serial_sys.stamp_src.items);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 64 }, threaded_sys.stamp_src.items);
+}
+
 test "packed think span and optional pack keep an undisplaced row" {
     const allocator = std.testing.allocator;
     var data = DataSystem.init(allocator);
@@ -5552,11 +5733,17 @@ test "threaded think order allocates nothing after reserve" {
     const allocator = std.testing.allocator;
     var data = DataSystem.init(allocator);
     defer data.deinit();
-    try fillDenseCognitionPopulation(&data, 20);
+    const span: usize = think_column_alignment + 1;
+    for (0..span) |_| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+        try data.setAiAgent(entity, .{});
+        try data.setSimulationMetadata(entity, .{ .tier = .cognition, .always_active = true });
+    }
     var sys = SimulationScopeSystem.init(allocator);
     defer sys.deinit();
-    try sys.reserve(64);
-    try sys.reserveAiRows(64);
+    try sys.reserve(span);
+    try sys.reserveAiRows(span);
     const think_keys = sys.think_keys.capacity;
     const move_dest = sys.move_dest.capacity;
     const halo_indices = sys.ai_population_indices.capacity;
@@ -5571,10 +5758,18 @@ test "threaded think order allocates nothing after reserve" {
     try std.testing.expectEqual(move_dest, sys.move_dest.capacity);
     try std.testing.expectEqual(halo_indices, sys.ai_population_indices.capacity);
     try expectMergedThinkSet(&sys, &data, halo, 0, true);
+    try std.testing.expectEqual(span, sys.ai_cognition_indices.items.len);
+    for (sys.ai_cognition_indices.items, 0..) |*row, k| row.* = @intCast(k);
     try sys.packThinkSpan(&data, &threads, .{});
     try std.testing.expectEqual(think_keys, sys.think_keys.capacity);
     try std.testing.expectEqual(move_dest, sys.move_dest.capacity);
     try std.testing.expectEqual(halo_indices, sys.ai_population_indices.capacity);
+
+    sys.ai_cognition_indices.items[0] = @intCast(span - 1);
+    sys.ai_cognition_indices.items[span - 1] = 0;
+    const stamp_src = sys.stamp_src.capacity;
+    const stamp_src_staging = sys.stamp_src_staging.capacity;
+    const stamp_src_offsets = sys.stamp_src_offsets.capacity;
 
     var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
     const failing_allocator = failing.allocator();
@@ -5592,7 +5787,13 @@ test "threaded think order allocates nothing after reserve" {
     try sys.orderThinkPhases(&data, null, testThinkGrid(), &threads, .{});
     _ = try sys.gatherAiPopulations(&data, null, &threads, .{});
     _ = sys.mergeThinkSet(&data, 0);
+    try std.testing.expectEqual(span, sys.ai_cognition_indices.items.len);
+    sys.ai_cognition_indices.items[0] = @intCast(span - 1);
+    sys.ai_cognition_indices.items[span - 1] = 0;
     try sys.packThinkSpan(&data, &threads, .{});
+    try std.testing.expectEqual(stamp_src, sys.stamp_src.capacity);
+    try std.testing.expectEqual(stamp_src_staging, sys.stamp_src_staging.capacity);
+    try std.testing.expectEqual(stamp_src_offsets, sys.stamp_src_offsets.capacity);
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 }
 
