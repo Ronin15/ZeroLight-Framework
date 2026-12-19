@@ -256,10 +256,12 @@ add raw art to pack; until then the runtime ships the registered sidecars in
 `docs/atlas-asset-workflow.md` for the full filename-driven workflow, order
 manifests, and art-swap steps.
 
-Atlas packing, source-art export, and placeholder generation require Python 3
-and Pillow (`pip install pillow`). Runtime atlas lint reads registered PNG/JSON
-sidecars directly; it only needs Pillow when `source_assets/` is present and the
-source-to-runtime comparison invokes the packer.
+Atlas packing, source-art export, and placeholder generation require Python
+3.10 or later and Pillow (`pip install pillow`). Runtime atlas lint reads
+registered PNG/JSON sidecars directly; it only needs Pillow when
+`source_assets/` is present and the source-to-runtime comparison invokes
+the packer. That packer uses `zip(..., strict=True)`, so `zig build verify`
+needs Python 3.10 or later whenever `source_assets/` is present.
 
 Common commands:
 

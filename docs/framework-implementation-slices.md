@@ -202,7 +202,7 @@ the [archive](framework-implementation-slices-archive.md).
 | [**72**](roadmap/slices/slice-72.md) | In progress | Live Capacity Sizing Pass — F and G re-scoped after 64G |
 | [**73**](roadmap/slices/slice-73.md) | Not started | Data-Driven Cognition — after 49 |
 | [**74**](roadmap/slices/slice-74.md) | Not started | World Instances — after 64G, 49, 50, 75 |
-| [**75**](roadmap/slices/slice-75.md) | In progress | Far Simulation — audit filed seven findings; think-order cost-model miss is open — after 64G, 73 |
+| [**75**](roadmap/slices/slice-75.md) | In progress | Far Simulation — 73's think interval, unsettled `production-step` times, and the manual display check stay open — after 64G, 73 |
 | [**76**](roadmap/slices/slice-76.md) | Not started | Cave-Ins — after 64G, 88 |
 | [**77**](roadmap/slices/slice-77.md) | Not started | Explosions — after 64G, 76, 88 |
 | [**78**](roadmap/slices/slice-78.md) | Not started | Comptime Assessment — independent |
@@ -288,7 +288,7 @@ roadmap flow (Suggested Order) resumes after the AI branch.
    [87](roadmap/archive/slice-87.md) landed (archived; collect, backend, and
    subsystem; Vulkan `gpu-smoke` passed, other machines are not a gate), then
    [88](roadmap/archive/slice-88.md) landed (the `production-step` comparison is accepted) →
-   inert rows (75's movement, tiers, and collision) → [75](roadmap/slices/slice-75.md)'s tier mechanics. The render
+   inert rows (75's movement, tiers, and collision, landed) → [75](roadmap/slices/slice-75.md)'s tier mechanics (landed; 73's think interval and remaining acceptance stay open). The render
    backend pass has landed; it does not wait on the inert-row items. 89 was added by the owner
    2026-10-23 and ordered first 2026-10-24. Items the 64G combined
    review routed here (refs at `e2b9b2c`):
@@ -374,8 +374,8 @@ writes the findings into slice checklists or new slice files.
 **AI findings** (derived from code, 2026-10-11; benches to confirm):
 - **Critical:** far AI stops advancing (no thinking outside the halo, dormant
   past 48 chunks or 4 levels; memory and affect freeze), against
-  `engine-design.md` § Target scale. Owned by 75; its tier mechanics land in
-  the core branch.
+  `engine-design.md` § Target scale. Owned by 75; its tier mechanics landed
+  on the core branch. 73's think interval and remaining acceptance stay open.
 - **High:**
   - **Per-row gathers on main:** 84 moved the perception, decide, memory, and
     stagger-filter walks to workers; affect's gather is 88's item.
@@ -459,7 +459,7 @@ order.
 8a. **35's `world_gate` items** — closed on `core_systems2` (the rest of 35 is line 22).
 9. **87** Render Collect By Visible Chunks — landed (archived). Vulkan `gpu-smoke` passed; other machines are not a gate.
 9a. **88** DataSystem, Step Contracts, Pipeline, And Core Kernels Pass — landed (archived). The `production-step` comparison is accepted (after 87).
-9b. **Inert rows** (75's movement, tier-scan, and collision items), then **75's tier mechanics** — after 88 (core-systems branch; the rest of 75 is line 14). Collision's share moved from 86.
+9b. **Inert rows** (75's movement, tier-scan, and collision items), then **75's tier mechanics** — landed on `core_systems2` after 88. 73's think interval and remaining acceptance stay open (the rest of 75 is line 14). Collision's share moved from 86.
 9c. **87's render backend pass** — landed with the slice checklist. It does not wait on 9b.
 10. **76** Cave-Ins — after 64G, 88.
 11. **77** Explosions — after 64G, 76, 88.

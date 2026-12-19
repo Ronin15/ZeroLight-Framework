@@ -2,12 +2,17 @@
 
 > [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](slice-64g.md); [Slice 73](slice-73.md) for its think-interval item; its core-branch items after [Slice 88](../archive/slice-88.md) (branch order) · Track: [Emergent AI](../tracks/emergent-ai.md)
 
-**Status: in progress.** Inert rows, tier mechanics, the tier docs, the dig-stage bench timer, the far-from-observer signal, far path requests, the scope-state classification, the scope-file audit, the chunk-derive lane kernel, and the tier-distance lane kernel have landed. Still open: 73's think interval, three audit findings below, the tests item, and acceptance. Its core-branch items (owner 2026-10-16; index,
-merged order 9b) are the inert-rows item and the tier mechanics: fidelity
-bands, every agent thinking at its band's cadence, whole-population index
-coverage, movement near full rate, and `dormant` for inert rows only. They
-need nothing from 73; 73's per-agent interval later takes the band as one
-input (Architecture notes).
+**Status: in progress.** Inert rows, tier mechanics, the dest-run reserve,
+the think-pack tuners, the `pack_stamp` windows, the every-band tests, and
+`zig build verify` have landed. Still open: 73's think interval, the
+near-observer A/B (crowd and spread `production-step` stayed `settled=no`),
+the `production-step` level-count and level-side times (those cases stayed
+`settled=no`), and the manual display check. Its core-branch items (owner
+2026-10-16; index, merged order 9b) are the inert-rows item and the tier
+mechanics: fidelity bands, every agent thinking at its band's cadence,
+whole-population index coverage, movement near full rate, and `dormant` for
+inert rows only. They need nothing from 73; 73's per-agent interval later
+takes the band as one input (Architecture notes).
 
 Goal: fidelity falls with distance from the observer (the camera focus, or
 a player when a game has one), and nothing that exists stops advancing.
@@ -21,53 +26,54 @@ not in.
 
 ### Current foundation
 
-Scope comes from one camera and puts far entities to sleep.
+Scope comes from the observer's fixed-step view. Distance sets a band and a
+think cadence. Agents are never `dormant`.
 
-- Tiers (`src/game/simulation_scope.zig`): `SimulationTier` `dormant`,
-  `kinematic` (moves, no collision), `locomotion` (moves and collides),
-  `cognition` (adds AI, steering, path requests). `allowsCognition` is true
-  for `cognition` only, so `kinematic` and `locomotion` rows never think.
+- Tiers (`src/game/simulation_scope.zig`): `SimulationTier` `dormant`
+  (inert rows only), `kinematic` (moves, no collision), `locomotion` (moves
+  and collides), `cognition` (same collision as locomotion, cadence 4),
+  `lowest` (moves, no collision, cadence 64). `allowsCognition` is true for
+  every tier except `dormant`. Think cadences are 4 / 16 / 32 / 64.
 - Bands: `tierForChunkDistance` over `cognition_halo_chunks` (16),
   `locomotion_halo_chunks` (32), and `kinematic_halo_chunks` (48) chunks
-  past the view; `ActiveRegion.lodDistance` adds `level_distance_chunks`
-  (16) per level away from the view's level.
+  past the view; past that halo the band is `lowest`.
+  `ActiveRegion.lodDistance` adds `level_distance_chunks` (16) per level
+  away from the view's level.
 - Tier policy (`scanTierPolicy` in `src/game/systems/simulation_scope.zig`,
-  stage `tier_policy`) demotes every row that is not `always_active` past
-  `kinematic_halo_chunks` to `dormant` through `set_simulation_tier` commands
-  at the commit seam. Entering `dormant` zeroes velocity
-  (`DataSystem.snapInterpolationIfStill`), so dormant rows freeze while
-  movement integrates the full contiguous range.
-- Inside the cognition halo an agent thinks one step in
-  `cognition_stagger_n` (4) by `stagger_phase`; `gatherAiPopulations`
-  excludes out-of-halo agents entirely; the spatial index (every neighbor
-  query's candidates) indexes the unstaggered halo, and the think set is its
-  rows on this step's phase, in the index's cell-major order
-  (`ai_cognition_order`, Slice 84); `always_active` bypasses halo, stagger,
-  and demotion.
+  stage `tier_policy`) assigns `cognition`, `locomotion`, `kinematic`, or
+  `lowest` through `set_simulation_tier` commands at the commit seam.
+  Distance does not write `dormant`. A null region assigns `lowest`.
+- The think set is the due groups of the whole AI population
+  (`mergeThinkSet`, then `packThinkSpan`). The spatial index is every AI
+  row. `always_active` thinks every step. Cadence is a pure function of
+  band, `stagger_phase`, and the step (`thinksThisStep`). 73's per-agent
+  think interval is not in this tree.
 - Source: `simViewRegion` (`src/game/simulation_pipeline.zig`) reads
   `sim_view` = `GameDemoState.simViewRect()`, the camera as of the previous
   step's end (`updateCamera` runs after `pipeline.update`), anchored at
   `player.current_level`. Render visibility never feeds it.
-- Full-active fallback: a world with no chunks yields no region, so no halo,
-  stagger, or demotion applies and everything runs at full cost.
+- A world with no chunks yields no region and assigns `lowest`; cadence
+  still applies.
 - One observer, one view, one world (74).
-- Movement integrates every row (`src/game/systems/movement.zig:55`) and the
-  tier policy scans every row (`scanTierPolicy`,
-  `src/game/systems/simulation_scope.zig:576`), rows at rest included.
-- Measured, `production-step` tuned (Debug, `5d5a089`):
-  - At the base config (spread P 4,096, 1024², 8 levels), half the rows are
-    dormant and 101 think per step. At L 32, 87% are dormant; at side
-    2048, 68%. Across spread P 1,024 → 16,384, only 28 → 436 rows think per
-    step.
-  - The step gets cheaper as rows freeze: 4.76 / 2.29 / 1.09 ms at L 1 / 8 /
-    32, and 3.12 / 2.29 / 1.28 ms at side 512 / 1024 / 2048. The group's pass
-    shape requires every row to advance.
-  - Inert rows take tiers like agents and raise the step on the
-    `production-step` inert axis ([86](../archive/slice-86.md) holds the
-    numbers). This slice's collision checklist item carries collision's share.
-  - `untimed` (stages with no perf-log timer: scope advance, tier policy,
-    collision scope gather, plane traversal, action react, dig) is 2–20% of
-    the step.
+- Movement integrates the advancing prefix
+  (`src/game/systems/movement.zig:219`). The tier policy scans that same
+  prefix (`queueTierChanges`, `src/game/systems/simulation_scope.zig:1819`).
+- Measured at the wrap (Debug, `apple_m1`; counters are the proof; several
+  tuned cases printed `settled=no`, so those times are not judged):
+  - `far-sim` tuned: think-set sums over 64 steps equal the agent count at
+    1024, 4096, and 10000 (steps 16, 64, and 156–157). Extent items at
+    population 4096 keep that 4096 sum, index 4096, movement 4097, and
+    collision 1.
+  - `production-step` level-count and level-side at population 4096:
+    movement items stay 4097, index items stay 3584, dormant stays 0, and
+    the five tier counts sum to 4101. L1 settled at 3.86 ms. L8/L32 and
+    sides 512/2048 stayed `settled=no` at 4× warmup.
+  - Near-observer A/B against `3d829a4`: `ai` 4096 tuned 1.86 ms vs 1.77 ms
+    and `steering` 1024 tuned 649.4 µs vs 655.9 µs, both within noise.
+    Crowd and spread `production-step` stayed `settled=no`.
+- Pre-change baseline, `production-step` tuned (Debug, `5d5a089`): half the
+  rows were dormant at the base config, 87% at L 32, and 68% at side 2048.
+  The step got cheaper as rows froze.
 
 ### Architecture notes
 
@@ -131,7 +137,7 @@ Scope comes from one camera and puts far entities to sleep.
       item decay); agents are never dormant. Distance does not write
       `dormant`.
 - [x] Rows at rest cost no per-step movement or tier-scan work
-      (`movement.zig:55`, `systems/simulation_scope.zig:576`). Failure scenario: items
+      (`movement.zig:219`, `systems/simulation_scope.zig:1819`). Failure scenario: items
       and resource nodes at rest raise every step's cost (measured above).
       Pass: `production-step` flat in inert rows. Collision's share is
       the item below; render collect's is [87](../archive/slice-87.md).
@@ -199,37 +205,64 @@ Scope comes from one camera and puts far entities to sleep.
 - [x] `scanTierDistance` keeps distance and tier class in one lane kernel,
       including a short tail. The command compact stays scalar. Serial and
       threaded tier commands match, including a short tail.
-- [ ] Chunk derive grows a destination run inside the change loop
-      (`systems/simulation_scope.zig:367`). Failure: `reserveDrawableDestination`
-      calls `ensureTotalCapacity` once per visual chunk change, and
-      `drainPendingChunks` does the same per pending row
-      (`memory-performance.md` § Hot paths). Pass: one geometric reserve per
-      destination run on the main thread before any per-row link. After that
-      reserve, a `FailingAllocator` proves the link allocates nothing. OOM
-      still rolls the new reserves and the chunk columns back. Growth is
-      counted. Drawable runs stay off workers.
-- [ ] Think-pack tuners record the cognition span for work that is not that
-      span (`systems/simulation_scope.zig:560`). Failure: `think_pack_tuner`
-      samples include optional-column rounds, and the hole and retie tuners
-      are begun and finished at the span while they walk a shorter list or
-      another store (`threading.md` § Building a stage). Pass:
-      `think_pack_tuner` records one sample whose rounds are only that span's
-      AI image, scatter, and apply. Perception, memory, and affect each use
-      their own tuner at `listed`. Hole classify and optional retie begin,
-      run, and finish at the index count that round walks.
-- [ ] Think pack writes `pack_stamp` outside the range window
-      (`systems/simulation_scope.zig:1857`). Failure: `thinkPackJob` and
-      `optionalPackJob` store a moved source's stamp in a scattered `u32`
-      column, so neighboring ranges share cache lines
+- [x] Chunk derive grows a destination run inside the change loop.
+      Failure: `reserveDrawableDestination` called `ensureTotalCapacity`
+      once per visual chunk change, and `drainPendingChunks` did the same
+      per pending row (`memory-performance.md` § Hot paths). Pass: one
+      geometric reserve per destination run on the main thread before any
+      per-row link. After that reserve, a `FailingAllocator` proves the
+      link allocates nothing. OOM still rolls the new reserves and the
+      chunk columns back. Growth is counted. Drawable runs stay off
+      workers. Landed (`ac3c40f`, `2e04541`): `deriveChunks` and
+      `drainPendingChunks` count visual dest runs, one
+      `reserveDrawableSlots` per touched run
+      (`systems/simulation_scope.zig:593`, `:2052`), then
+      `relinkReservedDrawable`. `drawable_run_grows` and
+      `dest_scratch_grows` count growth. The dest-reserve proofs include
+      `"deriveChunks link allocates nothing after dest reserve"` and the
+      drain and OOM restores.
+- [x] Think-pack tuners record the cognition span for work that is not that
+      span. Failure: `think_pack_tuner` samples included optional-column
+      rounds, and the hole and retie tuners were begun and finished at the
+      span while they walked a shorter list or another store
+      (`threading.md` § Building a stage). Pass: `think_pack_tuner` records
+      one sample whose rounds are only that span's AI image, scatter, and
+      apply. Perception, memory, and affect each use their own tuner at
+      `listed`. Hole classify and optional retie begin, run, and finish at
+      the index count that round walks. Landed (`d57f0bb`, `f2bc357`):
+      `think_pack_tuner` begins and finishes at `n`
+      (`systems/simulation_scope.zig:745`, `:1412`). Perception, memory, and
+      affect pack at `listed` (`:1417-1419`, `:1632`). Hole classify begins
+      at `moves` (`:1481`). Optional retie begins at `indices.len`
+      (`:1572`). `"packed think span tuners record the span and each listed
+      column"` holds those counts.
+- [x] Think pack writes `pack_stamp` outside the range window. Failure:
+      `thinkPackJob` and `optionalPackJob` stored a moved source's stamp in
+      a scattered `u32` column, so neighboring ranges shared cache lines
       (`threading.md` § Writes, capacity, and determinism). Pass: each
       range's stamp stores land in a contiguous window that range owns,
       bucketed by destination in range order before the write. The threaded
-      pack parity test stays clean under ThreadSanitizer at its small fixture.
+      pack parity test stays clean under ThreadSanitizer at its small
+      fixture. Landed (`fefa60e`): pack jobs collect in-prefix moved
+      sources into range-owned `stamp_src` windows
+      (`systems/simulation_scope.zig:2788`, `:2920`). After compact,
+      `writePackedStamps` band-sorts those sources and `stampWriteJob`
+      writes `pack_stamp[source]` from stamp-slot ranges (`:2328-2332`).
+      `"threaded think pack stamp writes match serial"` passed
+      ThreadSanitizer at its 65-row fixture (3/3).
 - [x] `thinkPlaceJob`'s per-batch column slice is gone with that loop, and the
       place job does not call `.items` inside a batch loop.
-- [ ] Tests: an agent in every band advances (thinks, moves, paths) at its
-      cadence; the far signal is deterministic; results are identical across render cadence and worker
-      count; serial equals threaded.
+- [x] Tests: an agent in every band advances (thinks, moves, paths) at its
+      cadence; the far signal is deterministic; results are identical across
+      render cadence and worker count; serial equals threaded. Landed
+      (`a3bd2ba`): `"an agent in every band thinks moves and paths at its
+      cadence"` (`simulation_pipeline.zig:3521`) covers `cognition`,
+      `locomotion`, `kinematic`, and `lowest` over 64 steps.
+      `"every band results ignore the render visibility window and match
+      worker count"` (`:3586`) matches serial, a rewritten render window,
+      and two workers. `"farFromObserver follows tierForChunkDistance and
+      holds the kinematic band"` (`simulation_scope.zig:318`) is the far
+      signal.
 - [x] Bench `far-sim`: per-step cost at three or more populations and world
       sizes with most agents far from the observer. Debug, `x86_64_v2`.
       Think-set sums over 64 steps equal the agent count at 1024, 4096, and
@@ -242,14 +275,27 @@ Scope comes from one camera and puts far entities to sleep.
 
 ### Acceptance checks
 
-- [ ] No entity stops advancing because of distance from the observer
-      (tests over every band).
+- [x] No entity stops advancing because of distance from the observer
+      (tests over every band). The every-band tests above keep each agent
+      on the advancing prefix, thinking and pathing on its cadence, and
+      never `dormant`.
 - [ ] `far-sim` matches the cost model: think rows follow population divided
       by cadence, the index and movement follow the agent count, and neither
       grows with world extent. `production-step`, `ai`, and `steering` show
-      no near-observer regression beyond run-to-run spread.
+      no near-observer regression beyond run-to-run spread. Wrap counters
+      match the `far-sim` shape (above). `ai` 4096 and `steering` 1024
+      tuned A/B against `3d829a4` are within noise. Crowd and spread
+      `production-step` stayed `settled=no`, so those times are not judged.
 - [ ] `production-step` meets its pass shape on the level-count and
-      level-side axes with every row advancing at its tier.
+      level-side axes with every row advancing at its tier. Wrap counters
+      at population 4096 keep movement 4097, index 3584, dormant 0, and
+      five tier counts summing to 4101. L1 settled at 3.86 ms. L8/L32 and
+      sides 512/2048 stayed `settled=no` at 4× warmup (`--warmup 116`);
+      those times are not judged.
 - [ ] Manual (display, Debug): NPCs revisited after travelling far away have
-      moved and acted.
-- [ ] `zig build verify` passes.
+      moved and acted. Not run on this wrap.
+- [x] `zig build verify` passes. Wrap run at `70bc1ae`: `zig build verify
+      --summary all` passed (32/32) with Python 3.12 and Pillow. Default
+      `/usr/bin/python3` is 3.9.6 and fails `zip(..., strict=True)` in
+      `tools/pack_atlas.py`. `gpu-smoke` was not run: this wrap is
+      simulation.
