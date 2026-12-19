@@ -3042,7 +3042,10 @@ const PrimitiveVisual = @import("data_system.zig").PrimitiveVisual;
 const AiAgent = @import("data_system.zig").AiAgent;
 const MovementBody = @import("data_system.zig").MovementBody;
 const SimulationEvent = @import("simulation.zig").SimulationEvent;
+const SimulationIntent = @import("simulation.zig").SimulationIntent;
 const SimulationTier = @import("simulation_scope.zig").SimulationTier;
+const thinksThisStep = @import("simulation_scope.zig").thinksThisStep;
+const PathStatus = @import("systems/pathfinding.zig").PathStatus;
 const GridCell = @import("systems/pathfinding/types.zig").GridCell;
 const InterestMarkerId = @import("world/interest.zig").InterestMarkerId;
 
@@ -3224,6 +3227,356 @@ fn runScopeRenderWindowScenario(render_cadence: bool) !ScopeRenderTrace {
         try std.testing.expectEqual(SimulationTier.cognition, promote.tier);
     }
     return trace;
+}
+
+const every_band_agent_count = 4;
+const every_band_steps: u32 = 64;
+const every_band_sim_view = Rect{ .x = 0, .y = 0, .w = 32, .h = 32 };
+const every_band_bounds_width: f32 = 51 * 32;
+const every_band_bounds_height: f32 = 2 * 32;
+
+const EveryBandSpec = struct {
+    band: SimulationTier,
+    chunk_x: i32,
+};
+
+const every_band_specs = [every_band_agent_count]EveryBandSpec{
+    .{ .band = .cognition, .chunk_x = 0 },
+    .{ .band = .locomotion, .chunk_x = 25 },
+    .{ .band = .kinematic, .chunk_x = 41 },
+    .{ .band = .lowest, .chunk_x = 50 },
+};
+
+const EveryBandWorld = struct {
+    data: DataSystem = undefined,
+    world: WorldSystem = undefined,
+    player: Player = undefined,
+    frame: SimulationFrame = undefined,
+    threads: ThreadSystem = undefined,
+    pipeline: SimulationPipeline = undefined,
+    agents: [every_band_agent_count]EntityId = undefined,
+    data_ready: bool = false,
+    world_ready: bool = false,
+    frame_ready: bool = false,
+    threads_ready: bool = false,
+    pipeline_ready: bool = false,
+
+    fn init(self: *EveryBandWorld, max_worker_threads: usize) !void {
+        self.* = .{};
+        self.data = DataSystem.init(std.testing.allocator);
+        self.data_ready = true;
+        errdefer self.deinit();
+
+        self.player = try Player.spawn(&self.data);
+        self.player.current_level = 0;
+        placePlayerFlush(&self.data, self.player, .{ 0, 0 });
+
+        for (every_band_specs, 0..) |spec, i| {
+            const x = @as(f32, @floatFromInt(spec.chunk_x)) * 32 + 16;
+            const position = math.Vec2{ .x = x, .y = 16 };
+            const agent = try self.data.createEntity();
+            try self.data.setMovementBody(agent, .{
+                .position = position,
+                .previous_position = position,
+                .velocity = .{ .x = 20, .y = 0 },
+                .speed = 20,
+            });
+            try self.data.setAiAgent(agent, .{ .active_behavior = .pursue, .wander_amplitude = 0, .gain_pursue = 1.0 });
+            try self.data.setSteeringAgent(agent, .{
+                .agent_radius = 8,
+                .waypoint_tolerance = 4,
+                .avoidance_radius = 48,
+                .avoidance_weight = 1.5,
+                .max_neighbor_samples = 8,
+                .stuck_step_threshold = 3,
+                .replan_cooldown_steps = 4,
+                .unavailable_backoff_steps = 12,
+            });
+            try self.data.setWorldLevel(agent, 0);
+            try self.data.setSimulationMetadata(agent, .{
+                .tier = spec.band,
+                .chunk = .{ .x = spec.chunk_x, .y = 0 },
+                .stagger_phase = 0,
+            });
+            self.agents[i] = agent;
+        }
+
+        self.world = .{
+            .allocator = std.testing.allocator,
+            .width = 51,
+            .height = 2,
+            .tile_size = 32,
+            .chunk_size_tiles = 1,
+        };
+        self.world_ready = true;
+        _ = try self.world.addLevel(0);
+
+        self.frame = SimulationFrame.init(std.testing.allocator);
+        self.frame_ready = true;
+        self.threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = max_worker_threads });
+        self.threads_ready = true;
+        self.pipeline = try SimulationPipeline.init(std.testing.allocator, &self.data, every_band_bounds_width, every_band_bounds_height, .{
+            .contact_capacity = 8,
+            .movement_body_capacity = 8,
+            .navigation_world = &self.world,
+            .build_thread_system = &self.threads,
+            .pathfinding = .{
+                .max_group_fields = 1,
+                .worker_participant_count = self.threads.participantSlotCount(),
+            },
+        });
+        self.pipeline_ready = true;
+        try self.frame.reserveStreams(self.pipeline.eventCapacitySum(), 16, 16, 16, 16, 16 + 16);
+        try self.frame.reservePathRequests(1, 16);
+        try self.pipeline.reserve(&self.frame, 16);
+    }
+
+    fn deinit(self: *EveryBandWorld) void {
+        if (self.pipeline_ready) self.pipeline.deinit();
+        if (self.threads_ready) self.threads.deinit();
+        if (self.frame_ready) self.frame.deinit();
+        if (self.world_ready) self.world.deinit();
+        if (self.data_ready) self.data.deinit();
+        self.* = .{};
+    }
+};
+
+fn everyBandWorld(fixture: *EveryBandWorld, max_worker_threads: usize) !void {
+    try fixture.init(max_worker_threads);
+}
+
+fn rewriteEveryBandRenderWindow(world: *WorldSystem, step_index: usize) !void {
+    const rects = [_]Rect{
+        .{ .x = 50 * 32, .y = 0, .w = 32, .h = 32 },
+        .{ .x = 96, .y = 16, .w = 64, .h = 32 },
+        .{ .x = 800, .y = 0, .w = 32, .h = 64 },
+    };
+    try world.setVisibleChunksForWorldRect(rects[step_index % rects.len], sim_view_overscan_chunks, 0);
+}
+
+fn stepEveryBand(fixture: *EveryBandWorld, rewrite_render: bool, step_index: usize) !SimulationPipelineStats {
+    if (rewrite_render) try rewriteEveryBandRenderWindow(&fixture.world, step_index);
+    fixture.frame.beginStep();
+    const stats = try fixture.pipeline.update(.{
+        .data = &fixture.data,
+        .frame = &fixture.frame,
+        .world = &fixture.world,
+        .player = &fixture.player,
+        .thread_system = &fixture.threads,
+        .delta_seconds = 1.0 / 60.0,
+        .bounds_width = every_band_bounds_width,
+        .bounds_height = every_band_bounds_height,
+        .sim_view = every_band_sim_view,
+    });
+    _ = try fixture.pipeline.commitStructuralAndReact(&fixture.frame, &fixture.data, &fixture.world, &fixture.threads);
+    fixture.pipeline.syncPreviousPositions(&fixture.data);
+    return stats;
+}
+
+fn everyBandThinkSetContains(fixture: *const EveryBandWorld, entity: EntityId) bool {
+    const agents = fixture.data.aiAgentSliceConst();
+    for (fixture.pipeline.scope.ai_cognition_indices.items) |row| {
+        if (agents.entities[row].eql(entity)) return true;
+    }
+    return false;
+}
+
+fn everyBandItemsContain(items: anytype, entity: EntityId) bool {
+    for (items) |item| {
+        if (item.entity.eql(entity)) return true;
+    }
+    return false;
+}
+
+fn everyBandMovementIntentContains(items: []const SimulationIntent, entity: EntityId) bool {
+    for (items) |item| {
+        if (item.movement.entity.eql(entity)) return true;
+    }
+    return false;
+}
+
+fn everyBandNavigationIntent(items: []const NavigationIntent, entity: EntityId) ?NavigationIntent {
+    for (items) |item| {
+        if (item.entity.eql(entity)) return item;
+    }
+    return null;
+}
+
+fn everyBandPathServed(status: PathStatus) bool {
+    return status == .pending or status == .partial or status == .available;
+}
+
+fn everyBandOnAdvancing(data: *const DataSystem, entity: EntityId) bool {
+    const row = data.movementBodyDenseIndex(entity) orelse return false;
+    return row < data.movement_bodies.advancing;
+}
+
+fn recordEveryBandDuePaths(
+    fixture: *const EveryBandWorld,
+    served: *[every_band_agent_count]bool,
+    goals: *[every_band_agent_count]math.Vec2,
+    statuses: *[every_band_agent_count]PathStatus,
+    has_goal: *[every_band_agent_count]bool,
+) void {
+    const nav_intents = fixture.frame.navigation_intents.mergedItems();
+    const movement_intents = fixture.frame.intents.mergedItems();
+    const step = fixture.pipeline.scope.currentStep();
+    for (fixture.agents, every_band_specs, 0..) |agent, spec, i| {
+        if (!thinksThisStep(spec.band, false, 0, step)) continue;
+        const intent = everyBandNavigationIntent(nav_intents, agent) orelse continue;
+        if (everyBandMovementIntentContains(movement_intents, agent)) served[i] = true;
+        goals[i] = intent.goal;
+        has_goal[i] = true;
+        const body = fixture.data.movementBodyConst(agent).?;
+        statuses[i] = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, intent.goal, .default, null).status;
+    }
+}
+
+const EveryBandSnapshot = struct {
+    positions: [every_band_agent_count]math.Vec2,
+    previous_positions: [every_band_agent_count]math.Vec2,
+    velocities: [every_band_agent_count]math.Vec2,
+    tiers: [every_band_agent_count]SimulationTier,
+    stagger_phases: [every_band_agent_count]u8,
+    always_active: [every_band_agent_count]bool,
+    agents: [every_band_agent_count]AiAgent,
+    index_count: usize,
+    path_statuses: [every_band_agent_count]PathStatus,
+    served: [every_band_agent_count]bool,
+};
+
+fn snapshotEveryBand(
+    fixture: *const EveryBandWorld,
+    path_statuses: [every_band_agent_count]PathStatus,
+    served: [every_band_agent_count]bool,
+) EveryBandSnapshot {
+    var snapshot: EveryBandSnapshot = .{
+        .positions = undefined,
+        .previous_positions = undefined,
+        .velocities = undefined,
+        .tiers = undefined,
+        .stagger_phases = undefined,
+        .always_active = undefined,
+        .agents = undefined,
+        .index_count = fixture.pipeline.spatial_index.view().entryCount(),
+        .path_statuses = path_statuses,
+        .served = served,
+    };
+    for (fixture.agents, 0..) |agent, i| {
+        const body = fixture.data.movementBodyConst(agent).?;
+        const metadata = data_test_support.simulationMetadata(&fixture.data, agent).?;
+        snapshot.positions[i] = body.position;
+        snapshot.previous_positions[i] = body.previous_position;
+        snapshot.velocities[i] = body.velocity;
+        snapshot.tiers[i] = metadata.tier;
+        snapshot.stagger_phases[i] = metadata.stagger_phase;
+        snapshot.always_active[i] = metadata.always_active;
+        snapshot.agents[i] = data_test_support.aiAgent(&fixture.data, agent).?;
+    }
+    return snapshot;
+}
+
+fn runEveryBandIdentity(max_worker_threads: usize, rewrite_render: bool) !EveryBandSnapshot {
+    var fixture: EveryBandWorld = .{};
+    try everyBandWorld(&fixture, max_worker_threads);
+    defer fixture.deinit();
+    var served: [every_band_agent_count]bool = @splat(false);
+    var goals: [every_band_agent_count]math.Vec2 = @splat(.{});
+    var statuses: [every_band_agent_count]PathStatus = @splat(.missing);
+    var has_goal: [every_band_agent_count]bool = @splat(false);
+    var step_index: usize = 0;
+    while (step_index < every_band_steps) : (step_index += 1) {
+        _ = try stepEveryBand(&fixture, rewrite_render, step_index);
+        recordEveryBandDuePaths(&fixture, &served, &goals, &statuses, &has_goal);
+    }
+    if (rewrite_render) {
+        const render_region = fixture.world.visibleChunkRegion() orelse return error.TestExpectedRenderWindow;
+        try std.testing.expect(!std.meta.eql(render_region, fixture.world.chunkRegionForWorldRect(every_band_sim_view, sim_view_overscan_chunks).?));
+    } else {
+        try std.testing.expect(fixture.world.visibleChunkRegion() == null);
+    }
+    for (fixture.agents, 0..) |agent, i| {
+        try std.testing.expect(served[i]);
+        try std.testing.expect(has_goal[i]);
+        const body = fixture.data.movementBodyConst(agent).?;
+        const status = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, goals[i], .default, null).status;
+        try std.testing.expect(everyBandPathServed(status));
+        try std.testing.expect(everyBandPathServed(statuses[i]));
+    }
+    return snapshotEveryBand(&fixture, statuses, served);
+}
+
+test "an agent in every band thinks moves and paths at its cadence" {
+    var fixture: EveryBandWorld = .{};
+    try everyBandWorld(&fixture, 0);
+    defer fixture.deinit();
+
+    var served: [every_band_agent_count]bool = @splat(false);
+    var goals: [every_band_agent_count]math.Vec2 = @splat(.{});
+    var statuses: [every_band_agent_count]PathStatus = @splat(.missing);
+    var has_goal: [every_band_agent_count]bool = @splat(false);
+    var path_seen = false;
+    var step_index: u32 = 0;
+    while (step_index < every_band_steps) : (step_index += 1) {
+        var start_positions: [every_band_agent_count]math.Vec2 = undefined;
+        for (fixture.agents, 0..) |agent, i| start_positions[i] = fixture.data.movementBodyConst(agent).?.position;
+
+        const stats = try stepEveryBand(&fixture, false, step_index);
+        const s = fixture.pipeline.scope.currentStep();
+        try std.testing.expectEqual(step_index + 1, s);
+        try std.testing.expectEqual(@as(usize, 4), fixture.pipeline.spatial_index.view().entryCount());
+        const intents = fixture.frame.navigation_intents.mergedItems();
+        const movement_intents = fixture.frame.intents.mergedItems();
+        const requests = fixture.frame.path_requests.mergedItems();
+        if (requests.len > 0) path_seen = true;
+        var due_count: usize = 0;
+        for (every_band_specs) |spec| {
+            if (thinksThisStep(spec.band, false, 0, s)) due_count += 1;
+        }
+        try std.testing.expectEqual(due_count, stats.steering.selected_intent_count);
+        try std.testing.expectEqual(due_count, intents.len);
+        try std.testing.expectEqual(due_count, movement_intents.len);
+        for (fixture.agents, every_band_specs, 0..) |agent, spec, i| {
+            const due = thinksThisStep(spec.band, false, 0, s);
+            try std.testing.expectEqual(due, everyBandThinkSetContains(&fixture, agent));
+            try std.testing.expectEqual(due, everyBandItemsContain(intents, agent));
+            const requested_now = everyBandItemsContain(requests, agent);
+            const body = fixture.data.movementBodyConst(agent).?;
+            if (due) {
+                try std.testing.expect(everyBandMovementIntentContains(movement_intents, agent));
+                const intent = everyBandNavigationIntent(intents, agent) orelse return error.TestExpectedNavigationIntent;
+                const status = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, intent.goal, .default, null).status;
+                try std.testing.expect(everyBandPathServed(status));
+            } else {
+                try std.testing.expect(!everyBandMovementIntentContains(movement_intents, agent));
+                try std.testing.expect(!requested_now);
+            }
+            try std.testing.expect(body.position.x != start_positions[i].x or body.position.y != start_positions[i].y);
+            const metadata = data_test_support.simulationMetadata(&fixture.data, agent).?;
+            try std.testing.expectEqual(spec.band, metadata.tier);
+            try std.testing.expect(metadata.tier != .dormant);
+            try std.testing.expect(everyBandOnAdvancing(&fixture.data, agent));
+        }
+        recordEveryBandDuePaths(&fixture, &served, &goals, &statuses, &has_goal);
+    }
+
+    try std.testing.expect(path_seen);
+    for (fixture.agents, 0..) |agent, i| {
+        try std.testing.expect(has_goal[i]);
+        try std.testing.expect(served[i]);
+        try std.testing.expect(everyBandPathServed(statuses[i]));
+        const body = fixture.data.movementBodyConst(agent).?;
+        const status = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, goals[i], .default, null).status;
+        try std.testing.expect(everyBandPathServed(status));
+    }
+}
+
+test "every band results ignore the render visibility window and match worker count" {
+    const serial = try runEveryBandIdentity(0, false);
+    const rewritten = try runEveryBandIdentity(0, true);
+    const threaded = try runEveryBandIdentity(2, false);
+    try std.testing.expectEqualDeep(serial, rewritten);
+    try std.testing.expectEqualDeep(serial, threaded);
 }
 
 const share_test_pathfinding: PathfindingCapacity = .{
