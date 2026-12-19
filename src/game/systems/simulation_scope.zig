@@ -216,7 +216,7 @@ pub const SimulationScopeSystem = struct {
     perception_pack_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     memory_pack_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     affect_pack_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
-    // Hole classify and optional retie are rounds of their own passes.
+    // Hole classify and optional retie each record one sample per walked list.
     think_pack_retie_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     think_pack_hole_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     optional_retie_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
@@ -5503,6 +5503,10 @@ test "packed think span tuners record the span and each listed column" {
     }
     try expectTiedAiRows(&data);
     try expectPerceptionRowsTied(&data);
+    @memcpy(sys.ai_cognition_indices.items, &order);
+    try sys.packThinkSpan(&data, &threads, .{});
+    try std.testing.expectEqual(@as(usize, 2), sys.think_pack_hole_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 2), sys.optional_retie_tuner.sample_count);
 }
 
 test "threaded think order matches serial" {
