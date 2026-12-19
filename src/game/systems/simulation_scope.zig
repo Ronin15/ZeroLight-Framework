@@ -212,6 +212,10 @@ pub const SimulationScopeSystem = struct {
     think_order_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     think_key_pos_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     think_pack_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
+    // Each optional pack is its own pass at `listed`.
+    perception_pack_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
+    memory_pack_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
+    affect_pack_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     // Hole classify and optional retie are rounds of their own passes.
     think_pack_retie_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
     think_pack_hole_tuner: AdaptiveWorkTuner = AdaptiveWorkTuner.init(.{}),
@@ -292,6 +296,9 @@ pub const SimulationScopeSystem = struct {
             .think_order_tuner = AdaptiveWorkTuner.init(.{}),
             .think_key_pos_tuner = AdaptiveWorkTuner.init(.{}),
             .think_pack_tuner = AdaptiveWorkTuner.init(.{}),
+            .perception_pack_tuner = AdaptiveWorkTuner.init(.{}),
+            .memory_pack_tuner = AdaptiveWorkTuner.init(.{}),
+            .affect_pack_tuner = AdaptiveWorkTuner.init(.{}),
             .think_pack_retie_tuner = AdaptiveWorkTuner.init(.{}),
             .think_pack_hole_tuner = AdaptiveWorkTuner.init(.{}),
             .optional_retie_tuner = AdaptiveWorkTuner.init(.{}),
@@ -649,7 +656,7 @@ pub const SimulationScopeSystem = struct {
         const affect_grew = try data.ai_affects.ensurePackImage(data.allocator, data.ai_affects.len());
         try self.ensureThinkScratch(data.ai_agents.len());
         if (grew or perception_grew or memory_grew or affect_grew) self.noteThinkScratchGrow(n);
-        // The image fill and the prefix copies are rounds of this pack. One sample.
+        // AI image, scatter, and apply are the rounds of this sample.
         var rounds = RoundDispatch.beginAligned(Dispatch.init(thread_system, &self.think_pack_tuner, .{
             .items_per_range = config.items_per_range,
             .batches_per_participant = config.batches_per_participant,
@@ -686,12 +693,8 @@ pub const SimulationScopeSystem = struct {
         var side = ThinkPackSide{
             .thread_system = thread_system,
             .config = config,
-            .span = n,
         };
         try self.installThinkSpan(data, n, &copy, &side, copy_ranges);
-        _ = rounds.finish(n);
-        if (side.hole) |*hole| _ = hole.finish(n);
-        if (side.optional_retie) |*retie| _ = retie.finish(n);
     }
 
     fn clearThinkRuns(self: *SimulationScopeSystem) void {
@@ -1304,13 +1307,14 @@ pub const SimulationScopeSystem = struct {
             .items_per_range = items_per_range,
         };
         _ = copy.dispatch(n, &apply, thinkApplyJob);
+        _ = copy.rounds.finish(n);
         if (moves != 0) {
             self.appendRetieOutside();
             self.dispatchAiRetie(data, side.thread_system, side.config, &self.think_pack_retie_tuner);
         }
-        try self.packOptionalColumn(data, .perception, copy, side);
-        try self.packOptionalColumn(data, .memory, copy, side);
-        try self.packOptionalColumn(data, .affect, copy, side);
+        try self.packOptionalColumn(data, .perception, side, &self.perception_pack_tuner);
+        try self.packOptionalColumn(data, .memory, side, &self.memory_pack_tuner);
+        try self.packOptionalColumn(data, .affect, side, &self.affect_pack_tuner);
     }
 
     fn setIndexLen(list: *IndexList, len: usize) void {
@@ -1369,19 +1373,17 @@ pub const SimulationScopeSystem = struct {
         });
     }
 
-    fn beginHoleRounds(self: *SimulationScopeSystem, side: *ThinkPackSide) void {
-        if (side.hole != null) return;
-        side.hole = RoundDispatch.beginAligned(Dispatch.init(side.thread_system, &self.think_pack_hole_tuner, .{
+    fn beginHoleRounds(self: *SimulationScopeSystem, side: *ThinkPackSide, moves: usize) RoundDispatch {
+        return RoundDispatch.beginAligned(Dispatch.init(side.thread_system, &self.think_pack_hole_tuner, .{
             .items_per_range = side.config.items_per_range,
             .batches_per_participant = side.config.batches_per_participant,
             .max_worker_threads = side.config.max_worker_threads,
             .adaptive = side.config.adaptive,
-        }), side.span, think_column_alignment);
+        }), moves, think_column_alignment);
     }
 
     fn filterHoles(self: *SimulationScopeSystem, side: *ThinkPackSide, moves: usize, prefix: u32) void {
-        self.beginHoleRounds(side);
-        const hole = &side.hole.?;
+        var hole = self.beginHoleRounds(side, moves);
         const items_per_range = hole.selection.?.items_per_range;
         const ranges = rangeCount(moves, items_per_range);
         self.prepareHoleWindows(moves, ranges);
@@ -1402,6 +1404,7 @@ pub const SimulationScopeSystem = struct {
         const counts = self.pack_range_counts.items[0..actual];
         compactCounted(&self.pack_holes, counts, items_per_range, .moves);
         compactCounted(&self.pack_outside, counts, items_per_range, .perception);
+        _ = hole.finish(moves);
     }
 
     fn appendRetieOutside(self: *SimulationScopeSystem) void {
@@ -1411,20 +1414,14 @@ pub const SimulationScopeSystem = struct {
         self.move_dest.appendSliceAssumeCapacity(self.pack_outside.items);
     }
 
-    // One round. `indices` is at most the span this dispatch began at, so the
-    // inline range width still matches. A zero side does not run.
     fn dispatchOptionalRetie(self: *SimulationScopeSystem, data: *DataSystem, column: DataSystem.PackedColumn, side: *ThinkPackSide, indices: []const u32) void {
         if (indices.len == 0) return;
-        std.debug.assert(indices.len <= side.span);
-        if (side.optional_retie == null) {
-            side.optional_retie = RoundDispatch.beginAligned(Dispatch.init(side.thread_system, &self.optional_retie_tuner, .{
-                .items_per_range = side.config.items_per_range,
-                .batches_per_participant = side.config.batches_per_participant,
-                .max_worker_threads = side.config.max_worker_threads,
-                .adaptive = side.config.adaptive,
-            }), side.span, think_column_alignment);
-        }
-        const retie = &side.optional_retie.?;
+        var retie = RoundDispatch.beginAligned(Dispatch.init(side.thread_system, &self.optional_retie_tuner, .{
+            .items_per_range = side.config.items_per_range,
+            .batches_per_participant = side.config.batches_per_participant,
+            .max_worker_threads = side.config.max_worker_threads,
+            .adaptive = side.config.adaptive,
+        }), indices.len, think_column_alignment);
         const items_per_range = retie.selection.?.items_per_range;
         var job = OptionalRetieJob{
             .data = data,
@@ -1436,6 +1433,7 @@ pub const SimulationScopeSystem = struct {
         var actual: usize = 0;
         retie.run(indices.len, &job, &actual, optionalRetieJob);
         std.debug.assert(actual == job.range_count);
+        _ = retie.finish(indices.len);
     }
 
     fn growStamp(self: *SimulationScopeSystem, len: usize) void {
@@ -1454,7 +1452,7 @@ pub const SimulationScopeSystem = struct {
         return self.pack_stamp_id;
     }
 
-    fn packOptionalColumn(self: *SimulationScopeSystem, data: *DataSystem, column: DataSystem.PackedColumn, copy: *ThinkCopy, side: *ThinkPackSide) !void {
+    fn packOptionalColumn(self: *SimulationScopeSystem, data: *DataSystem, column: DataSystem.PackedColumn, side: *ThinkPackSide, tuner: *AdaptiveWorkTuner) !void {
         const listed = switch (column) {
             .perception => self.perception_pack.items.len,
             .memory => self.memory_pack.items.len,
@@ -1478,9 +1476,16 @@ pub const SimulationScopeSystem = struct {
             .memory => self.memory_pack.items,
             .affect => self.affect_pack.items,
         };
-        const items_per_range = copy.items_per_range;
+        var rounds = RoundDispatch.beginAligned(Dispatch.init(side.thread_system, tuner, .{
+            .items_per_range = side.config.items_per_range,
+            .batches_per_participant = side.config.batches_per_participant,
+            .max_worker_threads = side.config.max_worker_threads,
+            .adaptive = side.config.adaptive,
+        }), listed, think_column_alignment);
+        const items_per_range = rounds.selection.?.items_per_range;
         const ranges = rangeCount(listed, items_per_range);
         self.prepareMoveWindows(listed, ranges);
+        var copy = ThinkCopy{ .rounds = &rounds, .items_per_range = items_per_range };
         var image = OptionalPackJob{
             .data = data,
             .column = column,
@@ -1522,6 +1527,7 @@ pub const SimulationScopeSystem = struct {
             .items_per_range = items_per_range,
         };
         _ = copy.dispatch(listed, &apply, optionalPackJob);
+        _ = rounds.finish(listed);
         // Destinations, then outside. Not one list: together they can exceed the span.
         if (move_count != 0) {
             self.dispatchOptionalRetie(data, column, side, self.move_dest.items);
@@ -2120,9 +2126,6 @@ fn compactPairedPrefix(
 const ThinkPackSide = struct {
     thread_system: *ThreadSystem,
     config: ScopeConfig,
-    span: usize,
-    hole: ?RoundDispatch = null,
-    optional_retie: ?RoundDispatch = null,
 };
 
 const AiRetieJob = struct {
@@ -5206,6 +5209,7 @@ test "optional pack keeps listed rows when the component store outgrows the ai s
         try data.setMovementBody(entity.*, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
         try data.setAiAgent(entity.*, .{});
         try data.setAiPerception(entity.*, .{});
+        try data.setSimulationMetadata(entity.*, .{ .tier = .cognition, .stagger_phase = 0 });
     }
     // Perception rows with no AI row, past the scratch grown from the AI count.
     for (0..200) |_| {
@@ -5314,7 +5318,8 @@ test "packed think span and optional pack keep an undisplaced row" {
     const outside = try data.createEntity();
     try data.setMovementBody(outside, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
     try data.setAiAgent(outside, .{});
-    try data.setSimulationMetadata(outside, .{ .tier = .cognition, .chunk = .{ .x = 30, .y = 30 }, .stagger_phase = phase });
+    // Not due this step, so the think span leaves this AI row in place.
+    try data.setSimulationMetadata(outside, .{ .tier = .cognition, .chunk = .{ .x = 30, .y = 30 }, .stagger_phase = 1 });
     var sys = SimulationScopeSystem.init(allocator);
     defer sys.deinit();
     var threads = try inlineThreads();
@@ -5356,13 +5361,13 @@ test "optional pack reties listed rows that sit past the prefix" {
     defer data.deinit();
     const count = 2;
     const phase: u8 = 0;
-    // Outside the region, created first, so their perception rows occupy the prefix.
+    // Not due this step, created first, so their perception rows occupy the prefix.
     for (0..count) |_| {
         const entity = try data.createEntity();
         try data.setMovementBody(entity, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
         try data.setAiAgent(entity, .{});
         try data.setAiPerception(entity, .{});
-        try data.setSimulationMetadata(entity, .{ .tier = .cognition, .chunk = .{ .x = 30, .y = 30 }, .stagger_phase = phase });
+        try data.setSimulationMetadata(entity, .{ .tier = .cognition, .chunk = .{ .x = 30, .y = 30 }, .stagger_phase = 1 });
     }
     for (0..count) |_| {
         const entity = try data.createEntity();
@@ -5435,6 +5440,69 @@ test "packed think span keeps paired indices ahead of a one-component row from a
     }
     try std.testing.expectEqual(@as(u32, 1), agents.perception_row[think_column_alignment]);
     try std.testing.expectEqual(@as(u32, 1), agents.memory_row[think_column_alignment]);
+}
+
+test "packed think span tuners record the span and each listed column" {
+    const allocator = std.testing.allocator;
+    var data = DataSystem.init(allocator);
+    defer data.deinit();
+    for (0..4) |_| {
+        const extra = try data.createEntity();
+        try data.setAiPerception(extra, .{});
+    }
+    for (0..4) |_| {
+        const extra = try data.createEntity();
+        try data.setAiAffect(extra, .{});
+    }
+    const n: usize = 8;
+    var agents: [n]EntityId = undefined;
+    for (&agents, 0..) |*entity, index| {
+        entity.* = try data.createEntity();
+        try data.setMovementBody(entity.*, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+        try data.setAiAgent(entity.*, .{});
+        if (index < 4) {
+            try data.setAiPerception(entity.*, .{});
+            try data.setAiMemory(entity.*, .{});
+            try data.setAiAffect(entity.*, .{});
+        }
+    }
+    var sys = SimulationScopeSystem.init(allocator);
+    defer sys.deinit();
+    try sys.ai_cognition_indices.ensureTotalCapacity(allocator, n);
+    sys.ai_cognition_indices.items.len = n;
+    const order = [_]u32{ 1, 2, 3, 0, 4, 5, 6, 7 };
+    @memcpy(sys.ai_cognition_indices.items, &order);
+    var threads = try ThreadSystem.init(allocator, std.testing.io, .{ .max_worker_threads = 2 });
+    defer threads.deinit();
+    try sys.packThinkSpan(&data, &threads, .{});
+    try std.testing.expectEqual(@as(usize, 1), sys.think_pack_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 8), sys.think_pack_tuner.learned_item_count);
+    try std.testing.expectEqual(@as(usize, 8), sys.think_pack_tuner.last_request.?.item_count);
+    try std.testing.expectEqual(@as(usize, 1), sys.perception_pack_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.perception_pack_tuner.learned_item_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.perception_pack_tuner.last_request.?.item_count);
+    try std.testing.expectEqual(@as(usize, 1), sys.memory_pack_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.memory_pack_tuner.learned_item_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.memory_pack_tuner.last_request.?.item_count);
+    try std.testing.expectEqual(@as(usize, 1), sys.affect_pack_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.affect_pack_tuner.learned_item_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.affect_pack_tuner.last_request.?.item_count);
+    try std.testing.expectEqual(@as(usize, 1), sys.think_pack_hole_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_hole_tuner.learned_item_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_hole_tuner.last_request.?.item_count);
+    try std.testing.expectEqual(@as(usize, 2), sys.optional_retie_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.optional_retie_tuner.learned_item_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.optional_retie_tuner.last_request.?.item_count);
+    try std.testing.expectEqual(@as(usize, 1), sys.think_pack_retie_tuner.sample_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_retie_tuner.learned_item_count);
+    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_retie_tuner.last_request.?.item_count);
+    const packed_agents = data.aiAgentSliceConst();
+    for (order, 0..) |source, k| {
+        try std.testing.expectEqual(@as(u32, @intCast(k)), sys.ai_cognition_indices.items[k]);
+        try std.testing.expect(packed_agents.entities[k].eql(agents[source]));
+    }
+    try expectTiedAiRows(&data);
+    try expectPerceptionRowsTied(&data);
 }
 
 test "threaded think order matches serial" {
