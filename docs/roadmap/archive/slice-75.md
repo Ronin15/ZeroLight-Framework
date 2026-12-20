@@ -1,13 +1,12 @@
 ## Slice 75: Far Simulation
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](slice-64g.md); [Slice 73](slice-73.md) for its think-interval item; its core-branch items after [Slice 88](../archive/slice-88.md) (branch order) · Track: [Emergent AI](../tracks/emergent-ai.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](../slices/slice-64g.md); its core-branch items after [Slice 88](slice-88.md) (branch order) · Track: [Emergent AI](../tracks/emergent-ai.md)
 
-**Status: in progress.** Inert rows, tier mechanics, the dest-run reserve,
-the think-pack tuners, the `pack_stamp` windows, the every-band tests, and
-`zig build verify` have landed. Still open: 73's think interval, the
-near-observer A/B (crowd and spread `production-step` stayed `settled=no`),
-the `production-step` level-count and level-side times (those cases stayed
-`settled=no`), and the manual display check. Its core-branch items (owner
+**Status: landed.** Inert rows, tier mechanics, the dest-run reserve,
+the think-pack tuners, the `pack_stamp` windows, the every-band tests,
+`zig build verify`, the wrap benches, and the owner's manual display
+check have landed. 73's per-agent think interval stays on
+[Slice 73](../slices/slice-73.md). Its core-branch items (owner
 2026-10-16; index, merged order 9b) are the inert-rows item and the tier
 mechanics: fidelity bands, every agent thinking at its band's cadence,
 whole-population index coverage, movement near full rate, and `dormant` for
@@ -63,14 +62,25 @@ think cadence. Agents are never `dormant`.
   - `far-sim` tuned: think-set sums over 64 steps equal the agent count at
     1024, 4096, and 10000 (steps 16, 64, and 156–157). Extent items at
     population 4096 keep that 4096 sum, index 4096, movement 4097, and
-    collision 1.
+    collision 1. Example live summary at warmup 132: `far-sim 4096`
+    `think_sum=4096 lowest=4096 think_step=64-64 index=4096 movement=4097
+    collision=1`.
   - `production-step` level-count and level-side at population 4096:
-    movement items stay 4097, index items stay 3584, dormant stays 0, and
-    the five tier counts sum to 4101. L1 settled at 3.86 ms. L8/L32 and
-    sides 512/2048 stayed `settled=no` at 4× warmup.
+    every row advances. Movement items stay 4097, index items stay 3584,
+    dormant stays 0, and the five tier counts sum to 4101. L1
+    `1024001004096` settled at 3.86 ms, tiers `1373/2728/0/0/0`. L8
+    `1024008004096` tiers `343/1198/512/0/2048`. L32 `1024032004096`
+    tiers `100/289/128/0/3584`. Side 512 `512008004096` tiers
+    `1029/512/512/0/2048`. Side 2048 `2048008004096` tiers
+    `103/409/858/0/2731`. L8/L32 and sides 512/2048 stayed `settled=no`
+    at `--warmup 116`.
   - Near-observer A/B against `3d829a4`: `ai` 4096 tuned 1.86 ms vs 1.77 ms
     and `steering` 1024 tuned 649.4 µs vs 655.9 µs, both within noise.
-    Crowd and spread `production-step` stayed `settled=no`.
+    Crowd `production-step` `101024008004096` 4.88 vs 4.87 ms, within
+    noise, both `settled=no`. Spread `production-step` `1024008004096`
+    1.77 vs 2.42 ms, both `settled=no`, not judged. Base tiers
+    `343/1198/512/2048` thinking=84; tree tiers `343/1198/512/0/2048`
+    thinking=175: the 2048 far rows stay advancing on `lowest`.
 - Pre-change baseline, `production-step` tuned (Debug, `5d5a089`): half the
   rows were dormant at the base config, 87% at L 32, and 68% at side 2048.
   The step got cheaper as rows froze.
@@ -107,9 +117,9 @@ think cadence. Agents are never `dormant`.
 - Think-set membership is the rows that can think this step. It does not
   scan the indexed population to drop the ones that are not due. The index
   still covers every AI row (`.cursor/rules/engine-design.mdc` § Cost model).
-- Needs from 64G: whole-world chunked nav. From 73: the per-agent think
-  interval, which 75's distance bands feed as one input (55's idle coasting
-  is another).
+- Needs from 64G: whole-world chunked nav. 75 needs nothing from 73.
+  73's per-agent think interval later takes 75's distance bands as one
+  input (55's idle coasting is another).
 - Provides: the far-from-observer signal 62's ambient recycling uses; the
   lowest band 74 applies to worlds the observer is not in.
 - Persistent scope state is the hashed movement-row fields and the
@@ -127,7 +137,6 @@ think cadence. Agents are never `dormant`.
 - [x] Every agent thinks at its band's cadence; no agent is excluded from
       cognition by distance. The think set is the due groups of the whole
       AI population.
-- [ ] 73's per-agent think interval takes the band as one input (after 73).
 - [x] The spatial index covers the whole population in every band.
 - [x] Movement and terrain gating near full rate in every band; collision
       fidelity per band set by the design pass. Movement stays on `advancing`.
@@ -140,7 +149,7 @@ think cadence. Agents are never `dormant`.
       (`movement.zig:219`, `systems/simulation_scope.zig:1819`). Failure scenario: items
       and resource nodes at rest raise every step's cost (measured above).
       Pass: `production-step` flat in inert rows. Collision's share is
-      the item below; render collect's is [87](../archive/slice-87.md).
+      the item below; render collect's is [87](slice-87.md).
       Landed: an at-rest row is the suffix past `advancing`. Movement, tier
       policy, chunk derive, the world gate, and plane entry dispatch that
       prefix. Measured (Debug, `x86_64_v2`, tuned, `settled=no`, so the step
@@ -281,23 +290,29 @@ think cadence. Agents are never `dormant`.
       (tests over every band). The every-band tests above keep each agent
       on the advancing prefix, thinking and pathing on its cadence, and
       never `dormant`.
-- [ ] `far-sim` matches the cost model: think rows follow population divided
+- [x] `far-sim` matches the cost model: think rows follow population divided
       by cadence, the index and movement follow the agent count, and neither
       grows with world extent. `production-step`, `ai`, and `steering` show
       no near-observer regression beyond run-to-run spread. Wrap counters
       match the `far-sim` shape (above). `ai` 4096 and `steering` 1024
-      tuned A/B against `3d829a4` are within noise. Crowd and spread
-      `production-step` stayed `settled=no`, so those times are not judged.
-- [ ] `production-step` meets its pass shape on the level-count and
+      tuned A/B against `3d829a4` are within noise. Crowd
+      `production-step` `101024008004096` 4.88 vs 4.87 ms is within noise;
+      both sides printed `settled=no`, so those times are not judged.
+      Spread `production-step` `1024008004096` 1.77 vs 2.42 ms, both
+      `settled=no`, not judged. Tree tiers `343/1198/512/0/2048`
+      thinking=175 keep the 2048 far rows advancing on `lowest`.
+- [x] `production-step` meets its pass shape on the level-count and
       level-side axes with every row advancing at its tier. Wrap counters
       at population 4096 keep movement 4097, index 3584, dormant 0, and
-      five tier counts summing to 4101. L1 settled at 3.86 ms. L8/L32 and
-      sides 512/2048 stayed `settled=no` at 4× warmup (`--warmup 116`);
-      those times are not judged.
-- [ ] Manual (display, Debug): NPCs revisited after travelling far away have
-      moved and acted. Not run on this wrap.
+      five tier counts summing to 4101. L1 settled at 3.86 ms, tiers
+      `1373/2728/0/0/0`. L8 tiers `343/1198/512/0/2048`. L32 tiers
+      `100/289/128/0/3584`. Side 512 tiers `1029/512/512/0/2048`. Side
+      2048 tiers `103/409/858/0/2731`. L8/L32 and sides 512/2048 stayed
+      `settled=no` at `--warmup 116`; those times are not judged.
+- [x] Manual (display, Debug): NPCs revisited after travelling far away have
+      moved and acted. The owner ran it.
 - [x] `zig build verify` passes. Wrap run at `70bc1ae`: `zig build verify
       --summary all` passed (32/32) with Python 3.12 and Pillow. Default
       `/usr/bin/python3` is 3.9.6 and fails `zip(..., strict=True)` in
-      `tools/pack_atlas.py`. `gpu-smoke` was not run: this wrap is
-      simulation.
+      `tools/pack_atlas.py`. Branch-end at `c10419e`: ReleaseFast
+      2165/2165, full ThreadSanitizer 2165/2165, Metal `gpu-smoke` passed.

@@ -1,6 +1,6 @@
 ## Slice 69C: Time Skip
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 59](slice-59.md), [Slice 49](slice-49.md), [Slice 75](slice-75.md), [Slice 64B](slice-64b.md), [Slice 67B](slice-67b.md), [Slice 67E](slice-67e.md), [Slice 57B](slice-57b.md) · Track: [VoidLight port](../tracks/voidlight-port.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 59](slice-59.md), [Slice 49](slice-49.md), [Slice 75](../archive/slice-75.md), [Slice 64B](slice-64b.md), [Slice 67B](slice-67b.md), [Slice 67E](slice-67e.md), [Slice 57B](slice-57b.md) · Track: [VoidLight port](../tracks/voidlight-port.md)
 
 **Status: not started.**
 

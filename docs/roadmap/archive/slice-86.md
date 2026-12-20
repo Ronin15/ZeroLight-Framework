@@ -1,6 +1,6 @@
 ## Slice 86: Collision Subsystem Pass
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 83](slice-83.md) (layout and tuners), [Slice 84](slice-84.md) (branch order) · Related: [Slice 71B](../slices/slice-71b.md) (the static structure's 64B row), [Slice 72](../slices/slice-72.md) D1 (destructible resolve), [Slice 75](../slices/slice-75.md) (collision fidelity per band) · Track: standalone (engine core; [Engine-Core Overhaul](../../framework-implementation-slices.md#engine-core-overhaul))
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 83](slice-83.md) (layout and tuners), [Slice 84](slice-84.md) (branch order) · Related: [Slice 71B](../slices/slice-71b.md) (the static structure's 64B row), [Slice 72](../slices/slice-72.md) D1 (destructible resolve), [Slice 75](slice-75.md) (collision fidelity per band) · Track: standalone (engine core; [Engine-Core Overhaul](../../framework-implementation-slices.md#engine-core-overhaul))
 
 **Status: landed.** Owner direction 2026-10-11: collision as a whole
 subsystem against the current cost model and rules. 71B.1's collision queries
@@ -17,7 +17,7 @@ meet their pass. Tier-toggle trigger refresh and static query hit rows
 landed in `f027f48`. Range slots meet the bench's `2 * H(ranges)` bound by
 attribution (geometric slack plus slots a retune keeps; not a 3× cap).
 Tuned-versus-control runs after slice 89 match or beat the best control
-within spread. Rows at rest moved to [Slice 75](../slices/slice-75.md) for
+within spread. Rows at rest moved to [Slice 75](slice-75.md) for
 the inert-row step after 88. `zig build verify` passed.
 
 Goal: each body's broadphase work follows its local same-level density,
@@ -196,7 +196,7 @@ the current bench.
       shape the retune followed. These runs met the bound. The excess over
       3× is that slack plus the retained retune slots. The pass is the
       bound, not a 3× cap.
-- [x] Rows at rest routed to [75](../slices/slice-75.md). The pass is not
+- [x] Rows at rest routed to [75](slice-75.md). The pass is not
       met here: an inert row in a collision tier is gathered, sorted, and
       swept every step (measured axis in Current foundation). 75's collision
       item owns the pass, in the inert-row step after slice 88.
@@ -442,7 +442,7 @@ the current bench.
       tall, and inert fixtures; allocation-free warmed step. Contact parity
       across range sizes and worker counts, the tall and cross-level layout
       in `fillReferenceLayout`, and the warmed allocation-free step are in
-      `collision.zig`. The inert fixture is [75](../slices/slice-75.md)'s
+      `collision.zig`. The inert fixture is [75](slice-75.md)'s
       collision item.
 - [x] Docs: `docs/architecture.md` collision and response. The pipeline
       stage list matches `stage_order` (`collision_scope_gather` →
@@ -500,7 +500,7 @@ the current bench.
         aspect 256 serial 3.64 ms, tuned 999.9 µs.
 - [x] `production-step` ordered merge: collision main time is the ordered
       merge only, the checked gather-and-sort item. Flat in inert rows is
-      [75](../slices/slice-75.md)'s collision item, in the inert-row step
+      [75](slice-75.md)'s collision item, in the inert-row step
       after slice 88.
 - [x] Static split (if the gate passes): identical filtered contacts and
       response outcomes across every fixture and worker configuration;

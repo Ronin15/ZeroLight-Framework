@@ -1,6 +1,6 @@
 ## Slice 69F: Chunk Storage Forms For Large Worlds
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](slice-64g.md), [Slice 58](slice-58.md), [Slice 46](slice-46.md), [Slice 74](slice-74.md), [Slice 75](slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](slice-64g.md), [Slice 58](slice-58.md), [Slice 46](slice-46.md), [Slice 74](slice-74.md), [Slice 75](../archive/slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md)
 
 **Status: not started — gated** on a game whose worlds, at their design
 extent, depth, and count, cannot hold every chunk in its expanded form within

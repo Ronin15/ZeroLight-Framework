@@ -1,6 +1,6 @@
 ## Slice 74: World Instances
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](slice-64g.md), [Slice 49](slice-49.md), [Slice 50](slice-50.md), [Slice 75](slice-75.md) · Track: standalone (engine core; [Target Model](../../architecture.md#target-model))
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 64G](slice-64g.md), [Slice 49](slice-49.md), [Slice 50](slice-50.md), [Slice 75](../archive/slice-75.md) · Track: standalone (engine core; [Target Model](../../architecture.md#target-model))
 
 **Status: not started.**
 
@@ -29,6 +29,9 @@ One world per gameplay state; nothing models a set of worlds.
   destructible, audio controller) with its own tuners;
   `SimulationPipelineUpdateContext` borrows one `data`, `world`, `player`,
   and `frame`.
+- Slice 75 landed: distance from the observer's `sim_view` assigns
+  `cognition` / `locomotion` / `kinematic` / `lowest`. A world with no
+  view uses `lowest`. Agents are never `dormant`.
 - Single-world assumptions: `simViewRegion` anchors scope at
   `context.player.current_level` and `GameDemoState.simViewRect()` is the one
   camera; the dig controller, footsteps, perception's player candidate, and
@@ -110,9 +113,9 @@ One world per gameplay state; nothing models a set of worlds.
   move between worlds; what identity crosses is decided at the design pass.
 - Needs from 64G: terrain, nav, and links owned per chunk, so a world is
   created and destroyed by its chunks. Needs from 49: session seed and
-  `StepIndex`. Needs from 50: safe nested dispatch. Needs from 75: fidelity
-  bands from the observer, whose lowest band 74 applies to every world the
-  observer is not in.
+  `StepIndex`. Needs from 50: safe nested dispatch. From 75 (landed):
+  fidelity bands from the observer, whose lowest band 74 applies to every
+  world the observer is not in.
 - Provides: 65C generates worlds in play; 46 and 64B save and hash every
   world.
 

@@ -36,7 +36,7 @@ allocation-free and deterministic (serial == threaded, scalar == SIMD).
 | Posts / guard | 71A | Open (after 73) | Patrol / follow / guard, help call; `patrol` markers wired |
 | Cover-aware movement | 71C | Open (after 73) | Cover goals for flee and ranged pursue; `cover` markers wired |
 | AI selling | 71D | Open (after 73) | `trade` behavior; closes forage → sell |
-| Far simulation | 75 | Open | Cognition at slower ticks far from the observer, in every world |
+| Far simulation | 75 | Landed (archive) | Cognition at slower ticks far from the observer, in every world |
 
 ### Cognition redesign
 

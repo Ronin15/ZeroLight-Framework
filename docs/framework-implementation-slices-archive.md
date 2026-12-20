@@ -15,7 +15,7 @@ working; links to sibling open slices become `../slices/slice-<id>.md`), move
 its row from the index's Open Frontier table to the table below, and keep its
 acceptance history intact.
 
-**Archived coverage:** Slices 0–7, 8, 9–17, 18–25E, 26–32, 34, 36, 37, 39–41, 45, 47, 48, 81, 82, 83, 84, 85, 86, 87, 88, 90.
+**Archived coverage:** Slices 0–7, 8, 9–17, 18–25E, 26–32, 34, 36, 37, 39–41, 45, 47, 48, 75, 81, 82, 83, 84, 85, 86, 87, 88, 90.
 
 > Residual follow-ups from archived slices are never incomplete archive
 > checklists. Where they live today: Slice 30's deferred `memory_expired`
@@ -77,6 +77,7 @@ acceptance history intact.
 | [45](roadmap/archive/slice-45.md) | First Action-Intent Consumer Domain Controller (Destructibles) | First action-intent consumer: destructibles controller. |
 | [47](roadmap/archive/slice-47.md) | Un-Stagger The Shared Sensing Substrate | Un-staggered shared sensing substrate (perception defect fix). |
 | [48](roadmap/archive/slice-48.md) | SimulationPipeline Thin-Composer Restoration | `SimulationPipeline` thin-composer restoration. |
+| [75](roadmap/archive/slice-75.md) | Far Simulation | Distance from the observer sets a think cadence. Agents are never dormant. The spatial index covers every AI row. `dormant` is inert rows only. The owner ran the display check. |
 | [81](roadmap/archive/slice-81.md) | Split The Pathfinding Module | Pathfinding package split by job (publish, group service, intake, eviction, nav reaction, one-way closure, link bounds); bench file into `benchmarks/pathfinding/`, nav estimate into `nav_size.zig`. |
 | [82](roadmap/archive/slice-82.md) | Split The World Module | World files into `src/game/world/`; `world_system.zig` split into system, render, edit, worldgen. |
 | [83](roadmap/archive/slice-83.md) | Core-Branch Prep — Steering And Pipeline Splits, Stage-Owned Tuners | Steering split into `src/game/systems/steering/`, pipeline fixtures into `pipeline_test_support.zig`, every production stage on its own tuner. |

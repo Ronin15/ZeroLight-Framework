@@ -58,9 +58,10 @@ these outcomes.
 - Owner direction: worlds are fully simulated and several exist in play. The
   checksum covers every world instance and all simulated state,
   including far-simulation state; [Slice 74](slice-74.md) (world instances)
-  and [Slice 75](slice-75.md) (far simulation) classify their state under this
-  slice's completeness checks when they land
-  (`.cursor/rules/engine-design.mdc` § Target scale).
+  and [Slice 75](../archive/slice-75.md) (far simulation) classify their state under this
+  slice's completeness checks. 75 landed and classified its hashed
+  movement-row fields and stagger-arrival history; 74 classifies when it
+  lands (`.cursor/rules/engine-design.mdc` § Target scale).
 - Determinism guarantee and inputs: `.cursor/rules/simulation.mdc` §
   Determinism. Scope pinned here: same executable (target, CPU features,
   toolchain, runtime libm), same seed root and initial state, same per-step

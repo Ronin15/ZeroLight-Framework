@@ -24,7 +24,8 @@ Goal:
 - `src/game/ai_debug_overlay.zig` prepares behavior, tier, and digit
   `PreparedText`s per color, draws a drawable-space HUD block and
   world-space behavior labels, and bounds commands at one sprite per label.
-  Its tier block hard-codes today's tier names (`dormant` … `cognition`).
+  Its tier block hard-codes today's tier names (`cognition`,
+  `locomotion`, `kinematic`, `lowest`, `dormant`).
 - `src/render/text.zig`: after 53A/53B migrate the menus, the
   `PreparedText` / `TextCacheKey` / `TextEntrySlot` / `TextBackend` /
   `FontId` path has no consumer but these two overlays.
@@ -56,9 +57,10 @@ Goal:
 - Every `SimulationEventPayload` arm gets a compile-time decision (a line or
   explicit none) with no catch-all, so each later slice that adds an arm
   decides its line in its own change.
-- The AI overlay's tier block follows the live tier set (Slice 75 redefines
-  tiers as fidelity levels) rather than a hard-coded list, and never labels
-  a far agent as stopped (`.cursor/rules/simulation.mdc` § Scope and tiers).
+- The AI overlay's tier block follows the live tier set (Slice 75 landed
+  tiers as fidelity levels, including `lowest`) rather than a hard-coded
+  list, and never labels a far agent as stopped
+  (`.cursor/rules/simulation.mdc` § Scope and tiers).
 - Debug text follows the presentation scale and UI scale like all UI text
   (a documented size change from window pixel density).
 - The atlas page cap and atlas size never change; if the probe exceeds its

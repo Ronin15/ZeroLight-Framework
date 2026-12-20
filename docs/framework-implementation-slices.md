@@ -202,7 +202,6 @@ the [archive](framework-implementation-slices-archive.md).
 | [**72**](roadmap/slices/slice-72.md) | In progress | Live Capacity Sizing Pass — F and G re-scoped after 64G |
 | [**73**](roadmap/slices/slice-73.md) | Not started | Data-Driven Cognition — after 49 |
 | [**74**](roadmap/slices/slice-74.md) | Not started | World Instances — after 64G, 49, 50, 75 |
-| [**75**](roadmap/slices/slice-75.md) | In progress | Far Simulation — 73's think interval, unsettled `production-step` times, and the manual display check stay open — after 64G, 73 |
 | [**76**](roadmap/slices/slice-76.md) | Not started | Cave-Ins — after 64G, 88 |
 | [**77**](roadmap/slices/slice-77.md) | Not started | Explosions — after 64G, 76, 88 |
 | [**78**](roadmap/slices/slice-78.md) | Not started | Comptime Assessment — independent |
@@ -210,7 +209,7 @@ the [archive](framework-implementation-slices-archive.md).
 | [**80**](roadmap/slices/slice-80.md) | Not started | Observer And Optional Player Character — before 75 and 74 bind the observer |
 | [**89**](roadmap/slices/slice-89.md) | Programming landed; four items recorded | Thread-System Batch Follow-Ups And The World Gate Under The Rules — after the core-branch review work (`f4c4844`); four items stay recorded |
 
-**Recently settled (archive only):** 87, 88, 85, 86, 90, 84, 83, 82, 81, 37, 48, 47, 45, 40, 39, 41, 32, 8, 18–25E, 26–31, 34, 36 (plus 0–7, 9–17).
+**Recently settled (archive only):** 75, 87, 88, 85, 86, 90, 84, 83, 82, 81, 37, 48, 47, 45, 40, 39, 41, 32, 8, 18–25E, 26–31, 34, 36 (plus 0–7, 9–17).
 
 **Benches:** `.cursor/rules/tests-benchmarks.mdc`. `production-step` (extended by Slice 52C with CPU render prep, a state digest,
 and a NaN count) tracks the full fixed step's scaling shape across commits; 66E
@@ -224,7 +223,7 @@ residual only); open work grows beside that loop.
 
 | Track | Slices | Focus |
 | --- | --- | --- |
-| **Fully simulated worlds** | **64G** → **73** → **75** → **74** (74 after 50) | Chunk-owned terrain and nav, data-driven cognition, fidelity by distance from the observer, and world instances created, stepped, and destroyed in play. |
+| **Fully simulated worlds** | **64G** → **73** → **74** (74 after 50; 75 landed) | Chunk-owned terrain and nav, data-driven cognition, and world instances created, stepped, and destroyed in play. Fidelity by distance from the observer landed with 75. |
 | **Determinism & threading** | **49** → **50** → **89** → **90** → **52A–52D** → **64A** → **51** → **65A** → **64B** → **64C** → **65B** (65C after 58 and 74; 64D gated) | Seeded sessions, checksum over every world, serial == threaded results, and lane consumers. |
 | **Perf** | **89**, **90**, **72**, **55**, **35**, **70A**, **71B**, **68A** | Batch tuner and world gate, behavior independent of physical capacity, decision cadence, AI/steering math, sprite bandwidth, shared entity tables, static fast paths. |
 | **Release & platform** | **52A** → **52B** → **52C** → **66A**; **52D** after 52A; **66B–66E** gated | Pinned baseline, packaging, CI, crash triage; 52A before games fork, 66A before any build leaves the team. |
@@ -288,7 +287,7 @@ roadmap flow (Suggested Order) resumes after the AI branch.
    [87](roadmap/archive/slice-87.md) landed (archived; collect, backend, and
    subsystem; Vulkan `gpu-smoke` passed, other machines are not a gate), then
    [88](roadmap/archive/slice-88.md) landed (the `production-step` comparison is accepted) →
-   inert rows (75's movement, tiers, and collision, landed) → [75](roadmap/slices/slice-75.md)'s tier mechanics (landed; 73's think interval and remaining acceptance stay open). The render
+   inert rows (75's movement, tiers, and collision, landed) → [75](roadmap/archive/slice-75.md) landed (archived). 73's think interval stays on 73. The render
    backend pass has landed; it does not wait on the inert-row items. 89 was added by the owner
    2026-10-23 and ordered first 2026-10-24. Items the 64G combined
    review routed here (refs at `e2b9b2c`):
@@ -374,8 +373,8 @@ writes the findings into slice checklists or new slice files.
 **AI findings** (derived from code, 2026-10-11; benches to confirm):
 - **Critical:** far AI stops advancing (no thinking outside the halo, dormant
   past 48 chunks or 4 levels; memory and affect freeze), against
-  `engine-design.md` § Target scale. Owned by 75; its tier mechanics landed
-  on the core branch. 73's think interval and remaining acceptance stay open.
+  `engine-design.md` § Target scale. Owned by 75; landed and archived.
+  73's think interval stays on 73.
 - **High:**
   - **Per-row gathers on main:** 84 moved the perception, decide, memory, and
     stagger-filter walks to workers; affect's gather is 88's item.
@@ -459,13 +458,13 @@ order.
 8a. **35's `world_gate` items** — closed on `core_systems2` (the rest of 35 is line 22).
 9. **87** Render Collect By Visible Chunks — landed (archived). Vulkan `gpu-smoke` passed; other machines are not a gate.
 9a. **88** DataSystem, Step Contracts, Pipeline, And Core Kernels Pass — landed (archived). The `production-step` comparison is accepted (after 87).
-9b. **Inert rows** (75's movement, tier-scan, and collision items), then **75's tier mechanics** — landed on `core_systems2` after 88. 73's think interval and remaining acceptance stay open (the rest of 75 is line 14). Collision's share moved from 86.
+9b. **Inert rows** (75's movement, tier-scan, and collision items), then **75's tier mechanics** — landed on `core_systems2` after 88 (archived). Collision's share moved from 86.
 9c. **87's render backend pass** — landed with the slice checklist. It does not wait on 9b.
 10. **76** Cave-Ins — after 64G, 88.
 11. **77** Explosions — after 64G, 76, 88.
 12. **49** Session Seed And Determinism Checksum Harness — after 64G.
 13. **73** Data-Driven Cognition — after 49.
-14. **75** Far Simulation — after 64G, 73 (its core-branch items are line 9b).
+14. **75** Far Simulation — landed (archived). Its core-branch items are line 9b.
 15. **74** World Instances — after 64G, 49, 50, 75.
 16. **52A** Release CPU Baseline, Toolchain Pins, Pinned SDL, Committed Shaders.
 17. **52B** Platform Packaging Layouts — after 52A.

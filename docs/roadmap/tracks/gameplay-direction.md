@@ -30,7 +30,7 @@ The direction is `.cursor/rules/engine-design.mdc` § Target scale (summary:
 | Chunk-owned terrain and nav | [64G](../slices/slice-64g.md) |
 | Terrain destruction: cave-ins, explosions | [76](../slices/slice-76.md), [77](../slices/slice-77.md) |
 | World instances (create, step, destroy in play) | [74](../slices/slice-74.md) |
-| Far simulation (fidelity by distance from the observer, every world) | [75](../slices/slice-75.md) |
+| Far simulation (fidelity by distance from the observer, every world) | [75](../archive/slice-75.md) |
 | Data-driven cognition | [73](../slices/slice-73.md) |
 | Worldgen on chunk-owned terrain | [58](../slices/slice-58.md), [69A](../slices/slice-69a.md), [69F](../slices/slice-69f.md) |
 | Items at rest (dormant, outdoor decay) | [57](../slices/slice-57.md) |

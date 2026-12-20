@@ -1,6 +1,6 @@
 ## Slice 73: Data-Driven Cognition
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 33](slice-33.md) (landed; archive [31](../archive/slice-31.md), [32](../archive/slice-32.md)), [Slice 49](slice-49.md) · Before: [42](slice-42.md), [55](slice-55.md), [56](slice-56.md), [61](slice-61.md), [63](slice-63.md), [68B](slice-68b.md), [71A](slice-71a.md), [71C](slice-71c.md), [71D](slice-71d.md), [75](slice-75.md) · Track: [Emergent AI](../tracks/emergent-ai.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 33](slice-33.md) (landed; archive [31](../archive/slice-31.md), [32](../archive/slice-32.md)), [Slice 49](slice-49.md) · Before: [42](slice-42.md), [55](slice-55.md), [56](slice-56.md), [61](slice-61.md), [63](slice-63.md), [68B](slice-68b.md), [71A](slice-71a.md), [71C](slice-71c.md), [71D](slice-71d.md), [75](../archive/slice-75.md) · Track: [Emergent AI](../tracks/emergent-ai.md)
 
 **Status: not started.** Owner direction 2026-10-08; gates every open slice
 that adds a drive or behavior.
@@ -54,10 +54,11 @@ sized to today's four drives and five behaviors:
   per-drive bars and per-behavior colours.
 - No task layer: a decision resolves one goal (`GoalResolution`); multi-step
   work (dig, haul, build) has no representation.
-- Cognition runs only inside the cognition halo at a 1-in-4 stagger
-  (`src/game/simulation_scope.zig` `cognition_halo_chunks`,
-  `cognition_stagger_n`); beyond the tier bands entities are `dormant`.
-  Slice 75 replaces that with slower ticks.
+- Distance from the observer sets a band and a think cadence
+  (`src/game/simulation_scope.zig`: `cognition` / `locomotion` /
+  `kinematic` / `lowest` at cadences 4 / 16 / 32 / 64). Agents are never
+  `dormant`. Slice 75's bands and slower ticks have landed. The per-agent
+  think interval below is still this slice's work.
 - `.cursor/rules/simulation.mdc` § AI and affect ("appends an `AiAffectDrive`
   tag, its columns, one appraisal path, and one weight-table row") and the
   Emergent AI track's former add-a-feeling procedure encode the one-at-a-time
@@ -110,8 +111,9 @@ sized to today's four drives and five behaviors:
 - Provides: 42 drives, coupling, and mood as content; 55's coast class as
   behavior data; 56 attack, 61 `need`/`forage`, 63 social impulses, 68B
   retaliation, 71A patrol/follow/return-home, 71C cover goals, 71D trade as
-  content plus any new primitive; 63 factions; 75 runs cognition at slower
-  ticks through the think interval.
+  content plus any new primitive; 63 factions; 75 already runs cognition
+  at slower ticks by band; this slice's think interval takes that band as
+  one input.
 - VoidLight reference: none; VoidLight behaviors are hand-coded classes.
 
 ### Checklist

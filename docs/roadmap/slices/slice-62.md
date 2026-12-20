@@ -1,12 +1,12 @@
 ## Slice 62: NPC Population, Spawning, And Spawn Tables
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 88](../archive/slice-88.md) (structural-share deferral), [Slice 49](slice-49.md), [Slice 57](slice-57.md), [Slice 58](slice-58.md), [Slice 59](slice-59.md), [Slice 63](slice-63.md), [Slice 64G](slice-64g.md), [Slice 75](slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 88](../archive/slice-88.md) (structural-share deferral), [Slice 49](slice-49.md), [Slice 57](slice-57.md), [Slice 58](slice-58.md), [Slice 59](slice-59.md), [Slice 63](slice-63.md), [Slice 64G](slice-64g.md), [Slice 75](../archive/slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md)
 
 **Status: not started.** Needs 49 (seed domain, `sim_view`), 58 (spec and
 per-chunk biome), 59 (day phase), 63 (merchant profiles and ledgers), 57
-(merchant stock), and 64G (walkability over chunk-owned nav). Slice 75 sets
-the fidelity at which spawned agents run far from the observer; 69A places
-village anchors; 71A adds home and leash.
+(merchant stock), and 64G (walkability over chunk-owned nav). Slice 75
+landed the fidelity at which spawned agents run far from the observer;
+69A places village anchors; 71A adds home and leash.
 
 Goal: data-driven, deterministic population in every world. World-anchored
 spawn points draw from spawn tables: weighted tables (archetype × faction ×
@@ -24,8 +24,11 @@ only committed state and the fixed-step sim view.
 ### Current foundation
 
 - Tier bands `cognition/locomotion/kinematic_halo_chunks = 16/32/48`,
-  `SimulationTier` (still with a `dormant` tier), `tierForChunkDistance`
-  (`src/game/simulation_scope.zig`); Slice 75 removes dormancy for agents.
+  `SimulationTier` (`dormant` is inert rows only; past the kinematic halo
+  the band is `lowest`), `tierForChunkDistance`
+  (`src/game/simulation_scope.zig`). Slice 75 landed: agents are never
+  dormant. `farFromObserver` is the far-from-observer signal this slice
+  uses.
 - `tier_policy` reads Slice 49's `simViewRegion`; `visibleChunkRegion()` is
   render-only after 49.
 - Deferred structure: `StructuralCommand.create_entity` / `destroy_entity`

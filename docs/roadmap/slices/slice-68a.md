@@ -1,6 +1,6 @@
 ## Slice 68A: Battle-Scale Hardening — Shared Entity Table, Action-Bus Fairness, Control Re-Baseline
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 55](slice-55.md), [Slice 56](slice-56.md), [Slice 75](slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md) · [Emergent AI](../tracks/emergent-ai.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 55](slice-55.md), [Slice 56](slice-56.md), [Slice 75](../archive/slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md) · [Emergent AI](../tracks/emergent-ai.md)
 
 **Status: not started.** Independent of Slice 35 (per-row math).
 

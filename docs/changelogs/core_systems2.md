@@ -6,16 +6,16 @@ Range: `main..core_systems2`
 
 Base: `a00acd2` (`Merge pull request #13 from Ronin15/core_systems`)
 
-Tip: in progress at `c10419e`. Slice 75's dest-run reserve, think-pack
-tuners, `pack_stamp` windows, every-band tests, and `zig build verify`
-have landed. 73's per-agent think interval stays open, so Slice 75 stays
-open. At `c10419e`, `zig build test -Doptimize=ReleaseFast --summary all`
+Tip: `9097d7b`. Slice 75 is closed and archived. The owner ran the
+manual display check: NPCs revisited after travelling far away have
+moved and acted. 73's per-agent think interval stays on Slice 73.
+At `c10419e`, `zig build test -Doptimize=ReleaseFast --summary all`
 passed (2165/2165) and the full
 `zig build test -Dsanitize-thread=true --summary all` passed (2165/2165)
 with no ThreadSanitizer report. The first ReleaseFast run at `a89bc38`
 failed one flaky tuner `sample_count` assert; `c10419e` changed those
 tests to walked-count proofs. `zig build gpu-smoke` exited 0 on Metal
-with MSL shaders. Slices 87 and 88 are archived. Slice 35's
+with MSL shaders. Slices 75, 87, and 88 are archived. Slice 35's
 `world_gate` items are closed.
 
 ## Summary
@@ -90,17 +90,25 @@ passed. Archived. Detail: `docs/roadmap/archive/slice-88.md`.
     at 1024, 4096, and 10000. Extent items at population 4096 keep that
     4096 sum, index 4096, movement 4097, and collision 1.
   - `production-step` level-count and level-side at population 4096:
-    movement items stay 4097, index items stay 3584, dormant stays 0, and
-    the five tier counts sum to 4101. L1 settled at 3.86 ms. L8/L32 and
-    sides 512/2048 stayed `settled=no` at 4× warmup.
+    every row advances. Movement items stay 4097, index items stay 3584,
+    dormant stays 0, and the five tier counts sum to 4101. L1 settled at
+    3.86 ms, tiers `1373/2728/0/0/0`. L8 tiers `343/1198/512/0/2048`.
+    L32 tiers `100/289/128/0/3584`. Side 512 tiers `1029/512/512/0/2048`.
+    Side 2048 tiers `103/409/858/0/2731`. L8/L32 and sides 512/2048
+    stayed `settled=no` at `--warmup 116`.
   - Near-observer A/B against `3d829a4`: `ai` 4096 tuned 1.86 ms vs
     1.77 ms and `steering` 1024 tuned 649.4 µs vs 655.9 µs, both within
-    noise. Crowd and spread `production-step` stayed `settled=no`.
+    noise. Crowd `production-step` `101024008004096` 4.88 vs 4.87 ms,
+    within noise, both `settled=no`. Spread `production-step`
+    `1024008004096` 1.77 vs 2.42 ms, both `settled=no`, not judged.
+    Base tiers `343/1198/512/2048` thinking=84; tree tiers
+    `343/1198/512/0/2048` thinking=175: the 2048 far rows stay advancing
+    on `lowest`.
   - `zig build verify --summary all` passed (32/32) at `70bc1ae` with
     Python 3.12 and Pillow. Default `/usr/bin/python3` is 3.9.6 and fails
     `zip(..., strict=True)` in `tools/pack_atlas.py`.
-  - Manual display check (NPCs revisited after travelling far) was not
-    run. `gpu-smoke` was not run: this wrap is simulation.
+  - The owner ran the manual display check: NPCs revisited after
+    travelling far away have moved and acted.
 - Branch-end at `c10419e`: `zig build test -Doptimize=ReleaseFast
   --summary all` passed (2165/2165). The post-commit re-run was cached
   from the identical tree. The first ReleaseFast run at
@@ -112,9 +120,9 @@ passed. Archived. Detail: `docs/roadmap/archive/slice-88.md`.
   store A/B frames, wrapped toroidal word, transfer growth 96 -> 192
   bytes, OOM-swept upload left the store unchanged then drew.
 
-Open: 73's per-agent think interval; the near-observer `production-step`
-A/B; the `production-step` level-count and level-side times; the manual
-display check.
+Closed and archived. The owner ran the visual check. 73's per-agent
+think interval stays on Slice 73. Detail:
+`docs/roadmap/archive/slice-75.md`.
 
 ## Other Changes
 
@@ -251,3 +259,4 @@ display check.
 - `70bc1ae` Think-order scratch is reserved at the population seam and sized for keyed removals.
 - `a89bc38` Slice 75 records the landed far-simulation work and leaves 73's think interval open.
 - `c10419e` Think-span tuner tests prove walked counts without a 0 ns sample.
+- `9097d7b` Branch-end gates record the ReleaseFast, ThreadSanitizer, and gpu-smoke passes.

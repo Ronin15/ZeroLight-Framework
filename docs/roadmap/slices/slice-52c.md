@@ -50,9 +50,9 @@ digests at every size.
 - `production-step` runs at least three points each along population and world
   extent (level size, depth), building its fixture directly rather than from
   the demo config, with a fixed settle step count (never scaled) so every case
-  runs identical steps. Once [Slice 74](slice-74.md) and
-  [Slice 75](slice-75.md) land, world count and far-simulated population join
-  the ladder in their own changes. Sim and render-prep halves are timed
+  runs identical steps. [Slice 75](../archive/slice-75.md) has landed, so
+  far-simulated population can join the ladder. Once [Slice 74](slice-74.md)
+  lands, world count joins in its own change. Sim and render-prep halves are timed
   separately; cases are serial and production threaded.
 - Digest: `state_digest` is 49's `simulationChecksum()` (covering every world
   instance) plus 64B's NaN count, taken after the timed loop; the bench defines
