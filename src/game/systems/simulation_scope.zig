@@ -3974,7 +3974,7 @@ fn expectRunHolds(data: *DataSystem, level: u16, chunk_x: i32, chunk_y: i32, ent
     try std.testing.expect(found);
 }
 
-test "threaded deriveChunks records one sample into its own tuner" {
+test "threaded deriveChunks walks its own tuner at the item count" {
     const allocator = std.testing.allocator;
 
     var threads = try ThreadSystem.init(allocator, std.testing.io, .{ .max_worker_threads = 2 });
@@ -3993,8 +3993,7 @@ test "threaded deriveChunks records one sample into its own tuner" {
     defer sys.deinit();
     const stats = try sys.deriveChunks(&data, &threads, .{ .tile_size = 32, .chunk_size_tiles = 8, .width = 256, .height = 256 }, .{});
     try std.testing.expectEqual(count, stats.item_count);
-    try std.testing.expectEqual(@as(usize, 1), sys.chunk_derive_tuner.sample_count);
-    try std.testing.expect(sys.chunk_derive_tuner.last_request != null);
+    try expectTunerWalked(&sys.chunk_derive_tuner, count);
 }
 
 test "scoped collision excludes kinematic and dormant bodies from contacts" {
@@ -5586,6 +5585,14 @@ test "optional pack keeps listed rows when the component store outgrows the ai s
     for (expected.items, 0..) |entity, k| try std.testing.expect(packed_rows.entities[k].eql(entity));
 }
 
+// Select stores the walked count even when `record` drops a 0 ns batch, so the
+// request is the proof that this tuner ran at `item_count`.
+fn expectTunerWalked(tuner: *const AdaptiveWorkTuner, item_count: usize) !void {
+    try std.testing.expect(tuner.last_request != null);
+    try std.testing.expectEqual(item_count, tuner.last_request.?.item_count);
+    try std.testing.expectEqual(item_count, tuner.learned_item_count);
+}
+
 fn expectTiedAiRows(data: *const DataSystem) !void {
     const agents = data.aiAgentSliceConst();
     for (agents.entities, agents.movement_row, 0..) |entity, movement, row| {
@@ -5841,7 +5848,7 @@ test "packed think span keeps paired indices ahead of a one-component row from a
     try std.testing.expectEqual(@as(u32, 1), agents.memory_row[think_column_alignment]);
 }
 
-test "packed think span tuners record the span and each listed column" {
+test "packed think span tuners walk the span and each listed column" {
     const allocator = std.testing.allocator;
     var data = DataSystem.init(allocator);
     defer data.deinit();
@@ -5874,27 +5881,13 @@ test "packed think span tuners record the span and each listed column" {
     var threads = try ThreadSystem.init(allocator, std.testing.io, .{ .max_worker_threads = 2 });
     defer threads.deinit();
     try sys.packThinkSpan(&data, &threads, .{});
-    try std.testing.expectEqual(@as(usize, 1), sys.think_pack_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 8), sys.think_pack_tuner.learned_item_count);
-    try std.testing.expectEqual(@as(usize, 8), sys.think_pack_tuner.last_request.?.item_count);
-    try std.testing.expectEqual(@as(usize, 1), sys.perception_pack_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.perception_pack_tuner.learned_item_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.perception_pack_tuner.last_request.?.item_count);
-    try std.testing.expectEqual(@as(usize, 1), sys.memory_pack_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.memory_pack_tuner.learned_item_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.memory_pack_tuner.last_request.?.item_count);
-    try std.testing.expectEqual(@as(usize, 1), sys.affect_pack_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.affect_pack_tuner.learned_item_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.affect_pack_tuner.last_request.?.item_count);
-    try std.testing.expectEqual(@as(usize, 1), sys.think_pack_hole_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_hole_tuner.learned_item_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_hole_tuner.last_request.?.item_count);
-    try std.testing.expectEqual(@as(usize, 2), sys.optional_retie_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.optional_retie_tuner.learned_item_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.optional_retie_tuner.last_request.?.item_count);
-    try std.testing.expectEqual(@as(usize, 1), sys.think_pack_retie_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_retie_tuner.learned_item_count);
-    try std.testing.expectEqual(@as(usize, 4), sys.think_pack_retie_tuner.last_request.?.item_count);
+    try expectTunerWalked(&sys.think_pack_tuner, 8);
+    try expectTunerWalked(&sys.perception_pack_tuner, 4);
+    try expectTunerWalked(&sys.memory_pack_tuner, 4);
+    try expectTunerWalked(&sys.affect_pack_tuner, 4);
+    try expectTunerWalked(&sys.think_pack_hole_tuner, 4);
+    try expectTunerWalked(&sys.optional_retie_tuner, 4);
+    try expectTunerWalked(&sys.think_pack_retie_tuner, 4);
     const packed_agents = data.aiAgentSliceConst();
     for (order, 0..) |source, k| {
         try std.testing.expectEqual(@as(u32, @intCast(k)), sys.ai_cognition_indices.items[k]);
@@ -5902,10 +5895,57 @@ test "packed think span tuners record the span and each listed column" {
     }
     try expectTiedAiRows(&data);
     try expectPerceptionRowsTied(&data);
+    var packed_once: [n]EntityId = undefined;
+    @memcpy(&packed_once, packed_agents.entities[0..n]);
     @memcpy(sys.ai_cognition_indices.items, &order);
     try sys.packThinkSpan(&data, &threads, .{});
-    try std.testing.expectEqual(@as(usize, 2), sys.think_pack_hole_tuner.sample_count);
-    try std.testing.expectEqual(@as(usize, 2), sys.optional_retie_tuner.sample_count);
+    try expectTunerWalked(&sys.think_pack_hole_tuner, 4);
+    try expectTunerWalked(&sys.optional_retie_tuner, 4);
+    const packed_again = data.aiAgentSliceConst();
+    for (order, 0..) |source, k| {
+        try std.testing.expectEqual(@as(u32, @intCast(k)), sys.ai_cognition_indices.items[k]);
+        try std.testing.expect(packed_again.entities[k].eql(packed_once[source]));
+    }
+
+    // AI-only rows: `packOptionalColumn` returns at `listed == 0`, so the hole
+    // tuner is begun once. That first begin is `last_request` and `learned_item_count`.
+    {
+        var hole_data = DataSystem.init(allocator);
+        defer hole_data.deinit();
+        for (0..n) |_| {
+            const entity = try hole_data.createEntity();
+            try hole_data.setMovementBody(entity, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+            try hole_data.setAiAgent(entity, .{});
+        }
+        var hole_sys = SimulationScopeSystem.init(allocator);
+        defer hole_sys.deinit();
+        try hole_sys.ai_cognition_indices.ensureTotalCapacity(allocator, n);
+        hole_sys.ai_cognition_indices.items.len = n;
+        @memcpy(hole_sys.ai_cognition_indices.items, &order);
+        try hole_sys.packThinkSpan(&hole_data, &threads, .{});
+        try expectTunerWalked(&hole_sys.think_pack_hole_tuner, 4);
+        try std.testing.expect(hole_sys.optional_retie_tuner.last_request == null);
+    }
+
+    // One listed column whose sources sit in the prefix: dest retie runs once
+    // and outside is empty, so the optional-retie tuner is begun once.
+    {
+        var retie_data = DataSystem.init(allocator);
+        defer retie_data.deinit();
+        for (0..n) |index| {
+            const entity = try retie_data.createEntity();
+            try retie_data.setMovementBody(entity, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+            try retie_data.setAiAgent(entity, .{});
+            if (index < 4) try retie_data.setAiPerception(entity, .{});
+        }
+        var retie_sys = SimulationScopeSystem.init(allocator);
+        defer retie_sys.deinit();
+        try retie_sys.ai_cognition_indices.ensureTotalCapacity(allocator, n);
+        retie_sys.ai_cognition_indices.items.len = n;
+        @memcpy(retie_sys.ai_cognition_indices.items, &order);
+        try retie_sys.packThinkSpan(&retie_data, &threads, .{});
+        try expectTunerWalked(&retie_sys.optional_retie_tuner, 4);
+    }
 }
 
 test "threaded think order matches serial" {
