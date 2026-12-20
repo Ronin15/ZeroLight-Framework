@@ -234,8 +234,10 @@ think cadence. Agents are never `dormant`.
       (`systems/simulation_scope.zig:745`, `:1412`). Perception, memory, and
       affect pack at `listed` (`:1417-1419`, `:1632`). Hole classify begins
       at `moves` (`:1481`). Optional retie begins at `indices.len`
-      (`:1572`). `"packed think span tuners record the span and each listed
-      column"` holds those counts.
+      (`:1572`). `"packed think span tuners walk the span and each listed
+      column"` (`systems/simulation_scope.zig:5851`) holds those walked
+      counts. `"threaded deriveChunks walks its own tuner at the item
+      count"` (`:3977`) holds the derive tuner's walked count.
 - [x] Think pack writes `pack_stamp` outside the range window. Failure:
       `thinkPackJob` and `optionalPackJob` stored a moved source's stamp in
       a scattered `u32` column, so neighboring ranges shared cache lines

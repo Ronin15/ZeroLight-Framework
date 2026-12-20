@@ -6,12 +6,17 @@ Range: `main..core_systems2`
 
 Base: `a00acd2` (`Merge pull request #13 from Ronin15/core_systems`)
 
-Tip: in progress at `70bc1ae`. Slice 75's dest-run reserve, think-pack
+Tip: in progress at `c10419e`. Slice 75's dest-run reserve, think-pack
 tuners, `pack_stamp` windows, every-band tests, and `zig build verify`
 have landed. 73's per-agent think interval stays open, so Slice 75 stays
-open. The branch-end ReleaseFast `zig build test` and the full
-`zig build test -Dsanitize-thread=true` have not been run. Slices 87 and
-88 are archived. Slice 35's `world_gate` items are closed.
+open. At `c10419e`, `zig build test -Doptimize=ReleaseFast --summary all`
+passed (2165/2165) and the full
+`zig build test -Dsanitize-thread=true --summary all` passed (2165/2165)
+with no ThreadSanitizer report. The first ReleaseFast run at `a89bc38`
+failed one flaky tuner `sample_count` assert; `c10419e` changed those
+tests to walked-count proofs. `zig build gpu-smoke` exited 0 on Metal
+with MSL shaders. Slices 87 and 88 are archived. Slice 35's
+`world_gate` items are closed.
 
 ## Summary
 
@@ -76,6 +81,9 @@ passed. Archived. Detail: `docs/roadmap/archive/slice-88.md`.
 - `70bc1ae`: think-order scratch is reserved at the population seam and
   sized for keyed removals. `reserveAiRows` holds `think_keys` to
   `count * 3`.
+- `c10419e`: think-span tuner tests prove walked counts
+  (`last_request.item_count` and `learned_item_count`). Those fields
+  stay stored when `AdaptiveWorkTuner.record` drops a 0 ns batch.
 - Wrap (Debug, `apple_m1`; counters are the proof; several tuned cases
   printed `settled=no`, so those times are not judged):
   - `far-sim` tuned: think-set sums over 64 steps equal the agent count
@@ -93,6 +101,16 @@ passed. Archived. Detail: `docs/roadmap/archive/slice-88.md`.
     `zip(..., strict=True)` in `tools/pack_atlas.py`.
   - Manual display check (NPCs revisited after travelling far) was not
     run. `gpu-smoke` was not run: this wrap is simulation.
+- Branch-end at `c10419e`: `zig build test -Doptimize=ReleaseFast
+  --summary all` passed (2165/2165). The post-commit re-run was cached
+  from the identical tree. The first ReleaseFast run at
+  `a89bc38` failed `"packed think span tuners record the span and each
+  listed column"` on a `sample_count` assert. Full
+  `zig build test -Dsanitize-thread=true --summary all` passed
+  (2165/2165) with no ThreadSanitizer report. `zig build gpu-smoke`
+  exited 0: driver metal, MSL shaders, sprite and tilemap submitted,
+  store A/B frames, wrapped toroidal word, transfer growth 96 -> 192
+  bytes, OOM-swept upload left the store unchanged then drew.
 
 Open: 73's per-agent think interval; the near-observer `production-step`
 A/B; the `production-step` level-count and level-side times; the manual
@@ -231,3 +249,5 @@ display check.
 - `fefa60e` Think pack writes pack_stamp from range-owned stamp windows.
 - `a3bd2ba` Every-band pipeline tests prove far agents still think, move, and path.
 - `70bc1ae` Think-order scratch is reserved at the population seam and sized for keyed removals.
+- `a89bc38` Slice 75 records the landed far-simulation work and leaves 73's think interval open.
+- `c10419e` Think-span tuner tests prove walked counts without a 0 ns sample.
