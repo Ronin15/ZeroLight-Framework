@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": ".cursor/hooks/zig-fmt.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}

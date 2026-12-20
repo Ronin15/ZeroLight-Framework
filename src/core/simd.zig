@@ -644,6 +644,25 @@ fn loadUint4LanesScalar(values: []const u32, count: usize) [lane_count]u32 {
     return lanes;
 }
 
+/// A lane loop's batch of `count` i32 values from `values`: one vector load of a full
+/// batch (`count >= lane_count`), else the live prefix with zero in the other lanes.
+/// Reads only `values[0..min(count, lane_count)]`.
+pub inline fn loadInt4Lanes(values: []const i32, count: usize) Int4 {
+    if (count >= lane_count) return loadInt4(values);
+    std.debug.assert(count <= lane_count);
+    std.debug.assert(values.len >= count);
+    var lanes = [_]i32{ 0, 0, 0, 0 };
+    for (0..count) |lane| lanes[lane] = values[lane];
+    return lanes;
+}
+
+/// Scalar form of `loadInt4Lanes`.
+fn loadInt4LanesScalar(values: []const i32, count: usize) [lane_count]i32 {
+    var lanes = [_]i32{ 0, 0, 0, 0 };
+    for (0..@min(count, lane_count)) |lane| lanes[lane] = values[lane];
+    return lanes;
+}
+
 /// A lane loop's batch store of `count` values to `values`: one store of a full batch
 /// (`count >= lane_count`), else the masked tail's live lanes only (`storeFloat4Prefix`).
 /// Writes only `values[0..min(count, lane_count)]`.
@@ -665,6 +684,25 @@ pub inline fn storeUint4Lanes(values: []u32, vector: Uint4, count: usize) void {
 
 /// Scalar form of `storeUint4Lanes`.
 fn storeUint4LanesScalar(values: []u32, lanes: [lane_count]u32, count: usize) void {
+    for (0..@min(count, lane_count)) |lane| values[lane] = lanes[lane];
+}
+
+/// A lane loop's batch store of `count` i32 values to `values`: one store of a full batch
+/// (`count >= lane_count`), else the live lanes only. Writes only
+/// `values[0..min(count, lane_count)]`.
+pub inline fn storeInt4Lanes(values: []i32, vector: Int4, count: usize) void {
+    if (count >= lane_count) {
+        std.debug.assert(values.len >= lane_count);
+        return storeInt4(values[0..lane_count], vector);
+    }
+    std.debug.assert(count <= lane_count);
+    std.debug.assert(values.len >= count);
+    const stored = toIntArray(vector);
+    for (0..count) |lane| values[lane] = stored[lane];
+}
+
+/// Scalar form of `storeInt4Lanes`.
+fn storeInt4LanesScalar(values: []i32, lanes: [lane_count]i32, count: usize) void {
     for (0..@min(count, lane_count)) |lane| values[lane] = lanes[lane];
 }
 
@@ -824,6 +862,18 @@ pub inline fn lerpVec2Float4(start: Vec2x4, end: Vec2x4, amount: Float4) Vec2x4 
 /// Per-lane 2D dot product: `ax * bx + ay * by`.
 pub inline fn dotFloat4(ax: Float4, ay: Float4, bx: Float4, by: Float4) Float4 {
     return addFloat4(mulFloat4(ax, bx), mulFloat4(ay, by));
+}
+
+/// Per-lane sine and cosine.
+pub const SinCos4 = struct {
+    sin: Float4,
+    cos: Float4,
+};
+
+/// SIMD counterpart of `math.sinCos`. Every lane is evaluated. A non-finite
+/// lane is NaN in both results; the caller masks the store.
+pub inline fn sinCosFloat4(angles: Float4) SinCos4 {
+    return .{ .sin = @sin(angles), .cos = @cos(angles) };
 }
 
 fn expectFloatArrayApprox(actual: [lane_count]f32, expected: [lane_count]f32) !void {
@@ -1315,6 +1365,38 @@ test "lengthDirection2Float4 matches math.lengthDirection in every lane" {
     }
 }
 
+test "sinCosFloat4 matches math.sinCos lane-for-lane" {
+    const pi: f32 = std.math.pi;
+    const finite = [_]Float4{
+        float4(0, 0.35, -0.2, 1.1),
+        float4(-0.0, pi / 2.0, -pi / 2.0, pi),
+        float4(-2.5, 1.0e6, pi + 0.5, -pi),
+    };
+    for (finite) |angles| {
+        const lanes = sinCosFloat4(angles);
+        const sines = toFloatArray(lanes.sin);
+        const cosines = toFloatArray(lanes.cos);
+        const angle_lanes = toFloatArray(angles);
+        for (0..lane_count) |lane| {
+            const expected = math.sinCos(angle_lanes[lane]);
+            try std.testing.expectEqual(@as(u32, @bitCast(expected.sin)), @as(u32, @bitCast(sines[lane])));
+            try std.testing.expectEqual(@as(u32, @bitCast(expected.cos)), @as(u32, @bitCast(cosines[lane])));
+        }
+    }
+
+    const mixed = float4(std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), 0);
+    const mixed_lanes = sinCosFloat4(mixed);
+    const mixed_sines = toFloatArray(mixed_lanes.sin);
+    const mixed_cosines = toFloatArray(mixed_lanes.cos);
+    for (mixed_sines[0 .. lane_count - 1], mixed_cosines[0 .. lane_count - 1]) |sine, cosine| {
+        try std.testing.expect(std.math.isNan(sine));
+        try std.testing.expect(std.math.isNan(cosine));
+    }
+    const zero = math.sinCos(0);
+    try std.testing.expectEqual(@as(u32, @bitCast(zero.sin)), @as(u32, @bitCast(mixed_sines[lane_count - 1])));
+    try std.testing.expectEqual(@as(u32, @bitCast(zero.cos)), @as(u32, @bitCast(mixed_cosines[lane_count - 1])));
+}
+
 test "lerpVec2Float4 matches scalar math.lerpVec2 lane-for-lane with distinct per-lane amounts" {
     const start = Vec2x4{
         .x = float4(0, 10, -4, 100),
@@ -1612,10 +1694,13 @@ test "shiftLeftUint4 and shiftRightUint4 match a per-lane shift" {
 test "lane batch loads and stores match their scalar forms and touch only the live lanes, full batches and every tail" {
     const floats = [_]f32{ -0.0, 1.5, std.math.inf(f32), -3.25, 7, 8 };
     const words = [_]u32{ 0, std.math.maxInt(u32), 0x8000_0001, 5, 6, 7 };
+    const ints = [_]i32{ 0, std.math.minInt(i32), -1, 5, 6, 7 };
     const float_lanes = [lane_count]f32{ 9.5, -0.0, std.math.floatMax(f32), 2 };
     const word_lanes = [lane_count]u32{ 11, 0, std.math.maxInt(u32), 0x7fff_ffff };
+    const int_lanes = [lane_count]i32{ 11, 0, std.math.maxInt(i32), -2 };
     const float_vector = loadFloat4(&float_lanes);
     const word_vector = loadUint4(&word_lanes);
+    const int_vector = loadInt4(&int_lanes);
     for (0..lane_count + 3) |count| {
         const live = @min(count, lane_count);
         // A load reads only a slice of `count` values, zero past the live lanes.
@@ -1645,6 +1730,16 @@ test "lane batch loads and stores match their scalar forms and touch only the li
         storeUint4LanesScalar(scalar_stored_words[0..], toUintArray(word_vector), count);
         try std.testing.expectEqual(scalar_stored_words, stored_words);
         for (stored_words, 0..) |stored, index| try std.testing.expectEqual(if (index < live) word_lanes[index] else 3, stored);
+
+        const loaded_ints = toIntArray(loadInt4Lanes(ints[0..count], count));
+        try std.testing.expectEqual(loadInt4LanesScalar(ints[0..count], count), loaded_ints);
+        for (loaded_ints, 0..) |lane, index| try std.testing.expectEqual(if (index < live) ints[index] else 0, lane);
+        var stored_ints = [_]i32{ 3, 3, 3, 3, 3, 3 };
+        var scalar_stored_ints = stored_ints;
+        storeInt4Lanes(stored_ints[0..], int_vector, count);
+        storeInt4LanesScalar(scalar_stored_ints[0..], toIntArray(int_vector), count);
+        try std.testing.expectEqual(scalar_stored_ints, stored_ints);
+        for (stored_ints, 0..) |stored, index| try std.testing.expectEqual(if (index < live) int_lanes[index] else 3, stored);
     }
 }
 

@@ -7,10 +7,7 @@ const Color = @import("../config.zig").Color;
 const math = @import("../core/math.zig");
 const pdqSort = @import("../core/sort.zig").pdq;
 const DataSystem = @import("data_system.zig").DataSystem;
-const ConstAssetReferenceSlice = @import("data_system.zig").ConstAssetReferenceSlice;
-const ConstMovementBodySlice = @import("data_system.zig").ConstMovementBodySlice;
-const ConstScopeColumnsSlice = @import("data_system.zig").ConstScopeColumnsSlice;
-const ConstPrimitiveVisualSlice = @import("data_system.zig").ConstPrimitiveVisualSlice;
+const DrawableRunColumns = @import("data_system.zig").DrawableRunColumns;
 const EntityId = @import("data_system.zig").EntityId;
 const Facing = @import("data_system.zig").Facing;
 const AssetReference = @import("data_system.zig").AssetReference;
@@ -29,9 +26,9 @@ const manifest = @import("../assets/manifest.zig");
 const WorldDepth = @import("render_depth.zig").WorldDepth;
 const render_depth = @import("render_depth.zig");
 const WorldSystem = @import("world/system.zig").WorldSystem;
+const GpuTileCopyThreads = @import("world/gpu_tiles.zig").GpuTileCopyThreads;
+const ThreadSystem = @import("../app/thread_system.zig").ThreadSystem;
 const level_z_step = @import("world/system.zig").level_z_step;
-const SimulationTier = @import("simulation_scope.zig").SimulationTier;
-const ActiveRegion = @import("simulation_scope.zig").ActiveRegion;
 const ParticleSystem = @import("systems/particle.zig").ParticleSystem;
 const ConstParticleSlice = @import("systems/particle.zig").ConstParticleSlice;
 
@@ -84,16 +81,13 @@ pub fn submitPreparedDraw(renderer: *Renderer, draw: PreparedDraw) !void {
     }
 }
 
-fn assetReferenceAt(assets: ConstAssetReferenceSlice, index: usize) AssetReference {
-    return .{
-        .sprite = assets.sprite_ids[index],
-        .atlas_entry_id = assets.atlas_entry_ids[index],
-    };
-}
-
 fn preparePrimitiveVisualRectSoA(
-    visuals: ConstPrimitiveVisualSlice,
-    visual_index: usize,
+    size_x: f32,
+    size_y: f32,
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    color_a: f32,
     render_x: f32,
     render_y: f32,
     record_depth: i32,
@@ -102,42 +96,46 @@ fn preparePrimitiveVisualRectSoA(
         .rect = .{
             .x = render_x,
             .y = render_y,
-            .w = visuals.size_x[visual_index],
-            .h = visuals.size_y[visual_index],
+            .w = size_x,
+            .h = size_y,
         },
         .color = .{
-            .r = visuals.color_r[visual_index],
-            .g = visuals.color_g[visual_index],
-            .b = visuals.color_b[visual_index],
-            .a = visuals.color_a[visual_index],
+            .r = color_r,
+            .g = color_g,
+            .b = color_b,
+            .a = color_a,
         },
         .order = RenderOrder.world(record_depth),
     } };
 }
 
 fn preparePrimitiveVisualSoA(
-    movement: ConstMovementBodySlice,
-    visuals: ConstPrimitiveVisualSlice,
-    movement_index: usize,
-    visual_index: usize,
+    size_x: f32,
+    size_y: f32,
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    color_a: f32,
+    depth_value: i32,
     render_x: f32,
     render_y: f32,
+    position_z: i32,
     asset_ref: AssetReference,
     runtime_assets: *const RuntimeAssets,
 ) PreparedDraw {
     const dest = Rect{
         .x = render_x,
         .y = render_y,
-        .w = visuals.size_x[visual_index],
-        .h = visuals.size_y[visual_index],
+        .w = size_x,
+        .h = size_y,
     };
-    const depth_band: WorldDepth = @fromBackingInt(@intCast(visuals.depth_values[visual_index]));
-    const order = worldOrder(movement.position_z[movement_index], depth_band);
+    const depth_band: WorldDepth = @fromBackingInt(depth_value);
+    const order = worldOrder(position_z, depth_band);
     const color = Color{
-        .r = visuals.color_r[visual_index],
-        .g = visuals.color_g[visual_index],
-        .b = visuals.color_b[visual_index],
-        .a = visuals.color_a[visual_index],
+        .r = color_r,
+        .g = color_g,
+        .b = color_b,
+        .a = color_a,
     };
 
     if (runtime_assets.sprite(asset_ref.sprite)) |sprite| {
@@ -198,9 +196,10 @@ pub fn worldOrder(base_z: i32, depth: WorldDepth) RenderOrder {
     return RenderOrder.world(render_depth.worldZWithOffset(base_z, depth));
 }
 
-/// Read-only gameplay inputs for one layered world render frame.
+/// Gameplay inputs for one layered world render frame. Collect refreshes
+/// drawable-run poses from movement; appearance is already on the run.
 pub const GameplayScene = struct {
-    data: *const DataSystem,
+    data: *DataSystem,
     world: *WorldSystem,
     player_entity: EntityId,
     player_level: u16,
@@ -210,9 +209,13 @@ pub const GameplayScene = struct {
 
 /// Reusable dynamic-record storage for a gameplay scene. Owned by the state
 /// instance for grow-only capacity; all algorithms live in this module.
+/// After collect, `records` are in (depth, sequence) order and each depth
+/// span is a contiguous range of them. `sort_indices` is reorder scratch and
+/// is empty then.
 pub const DynamicScenePrep = struct {
     allocator: std.mem.Allocator,
     records: std.ArrayList(DynamicRenderRecord) = .empty,
+    /// Reorder scratch. Empty once `records` are in (depth, sequence) order.
     sort_indices: std.ArrayList(usize) = .empty,
     depth_spans: std.ArrayList(DynamicDepthRange) = .empty,
     next_sequence: usize = 0,
@@ -252,6 +255,12 @@ pub const DynamicScenePrep = struct {
         self.records.appendAssumeCapacity(sequenced);
     }
 
+    fn appendWithSequence(self: *DynamicScenePrep, record: DynamicRenderRecord, sequence: usize) void {
+        var sequenced = record;
+        sequenced.sequence = sequence;
+        self.records.appendAssumeCapacity(sequenced);
+    }
+
     fn finalizeDepthBuckets(self: *DynamicScenePrep) void {
         self.depth_spans.clearRetainingCapacity();
         self.sort_indices.clearRetainingCapacity();
@@ -264,19 +273,20 @@ pub const DynamicScenePrep = struct {
 
         const records = self.records.items;
         pdqSort(usize, self.sort_indices.items, records, sortRecordIndexLessThan);
+        placeRecordsInIndexOrder(records, self.sort_indices.items);
+        self.sort_indices.clearRetainingCapacity();
 
         var span_start: usize = 0;
-        var current_depth = records[self.sort_indices.items[0]].depth;
-        for (self.sort_indices.items, 0..) |record_index, sorted_index| {
-            const depth = records[record_index].depth;
-            if (depth != current_depth) {
+        var current_depth = records[0].depth;
+        for (records, 0..) |record, index| {
+            if (record.depth != current_depth) {
                 self.depth_spans.appendAssumeCapacity(.{
                     .start = span_start,
-                    .end = sorted_index,
+                    .end = index,
                     .depth = current_depth,
                 });
-                span_start = sorted_index;
-                current_depth = depth;
+                span_start = index;
+                current_depth = record.depth;
             }
         }
         self.depth_spans.appendAssumeCapacity(.{
@@ -300,19 +310,17 @@ pub const DynamicDepthRange = struct {
 };
 
 pub fn dynamicRecordCapacity(scene: GameplayScene) usize {
-    const visual_count = scene.data.primitiveVisualSliceConst().entities.len;
     const player_marker_count: usize = 1;
-    return visual_count + player_marker_count + scene.particles.activeCount();
+    return visibleDrawableRows(scene) + player_marker_count + scene.particles.activeCount();
 }
 
 /// Peak gameplay sprite commands for the demo state. Stacked UI headroom covers
 /// pause/menu rects submitted after gameplay enqueue; `Engine` adds
 /// `Renderer.k_overlay_command_headroom` for the debug overlay afterward.
 pub fn spriteCommandCapacity(scene: GameplayScene) usize {
-    const visual_count = scene.data.primitiveVisualSliceConst().entities.len;
     const player_marker_count: usize = 1;
     return scene.world.reserveRenderRecords() +
-        visual_count +
+        visibleDrawableRows(scene) +
         player_marker_count +
         scene.particles.activeCount() +
         Renderer.k_stacked_state_ui_headroom;
@@ -348,6 +356,7 @@ pub fn submitGameplayFrame(
     runtime_assets: *const RuntimeAssets,
     interpolation_alpha: f32,
     camera_rect: Rect,
+    thread_system: ?*ThreadSystem,
 ) !void {
     const visible = VisibleWorldRect.fromCameraRect(
         camera_rect,
@@ -356,7 +365,107 @@ pub fn submitGameplayFrame(
         scene.world.tile_size,
     );
     try collectDynamicRecords(prep, scene, visible, runtime_assets, interpolation_alpha);
-    try submitLayeredWorld(scene, prep, renderer, runtime_assets);
+    try submitLayeredWorld(scene, prep, renderer, runtime_assets, thread_system);
+}
+
+fn visibleDrawableRows(scene: GameplayScene) usize {
+    const region = scene.world.visibleChunkRegion() orelse return 0;
+    const levels = scene.world.renderWindowLevels(scene.player_level) orelse return 0;
+    var count: usize = 0;
+    var level = levels.first;
+    while (level <= levels.last) : (level += 1) {
+        var chunk_y = region.min.y;
+        while (chunk_y < region.max_exclusive.y) : (chunk_y += 1) {
+            var chunk_x = region.min.x;
+            while (chunk_x < region.max_exclusive.x) : (chunk_x += 1) {
+                const run = scene.data.movement_bodies.drawableRunIndex(@intCast(level), chunk_x, chunk_y) orelse continue;
+                count += scene.data.movement_bodies.drawableRunLength(run);
+            }
+        }
+    }
+    const player = scene.data.movementBodyDenseIndex(scene.player_entity) orelse return count;
+    const scope = scene.data.scopeColumnsSliceConst();
+    const player_level: u32 = scope.level[player];
+    if (player_level >= levels.first and player_level <= levels.last) return count;
+    if (!region.containsChunk(.{ .x = scope.chunk_x[player], .y = scope.chunk_y[player] })) return count;
+    if (!scene.data.movementBodySliceConst().has_primitive_visual[player]) return count;
+    return count + 1;
+}
+
+fn emitCollectedRow(
+    prep: *DynamicScenePrep,
+    scene: GameplayScene,
+    visible: VisibleWorldRect,
+    runtime_assets: *const RuntimeAssets,
+    interpolation_alpha: f32,
+    run: DrawableRunColumns,
+    slot: usize,
+    previous_x: f32,
+    position_x: f32,
+    previous_y: f32,
+    position_y: f32,
+    size_x: f32,
+    size_y: f32,
+) void {
+    const render_x = math.lerp(previous_x, position_x, interpolation_alpha);
+    const render_y = math.lerp(previous_y, position_y, interpolation_alpha);
+    if (!visible.overlapsAabb(render_x, render_y, size_x, size_y)) return;
+
+    const movement_index: usize = run.movement_index[slot];
+    const has_asset = run.has_asset[slot];
+    const asset_ref: ?AssetReference = if (has_asset) .{
+        .sprite = run.sprite[slot],
+        .atlas_entry_id = run.atlas_entry_id[slot],
+    } else null;
+    const color_r = run.color_r[slot];
+    const color_g = run.color_g[slot];
+    const color_b = run.color_b[slot];
+    const color_a = run.color_a[slot];
+    const depth_value = run.depth_value[slot];
+    const position_z = run.position_z[slot];
+    if (asset_ref) |stored| {
+        const prepared = preparePrimitiveVisualSoA(
+            size_x,
+            size_y,
+            color_r,
+            color_g,
+            color_b,
+            color_a,
+            depth_value,
+            render_x,
+            render_y,
+            position_z,
+            stored,
+            runtime_assets,
+        );
+        prep.appendWithSequence(.{ .depth = prepared.depth(), .draw = prepared }, movement_index * 2);
+    } else {
+        const depth_band: WorldDepth = @fromBackingInt(depth_value);
+        const record_depth = render_depth.worldZWithOffset(position_z, depth_band);
+        prep.appendWithSequence(.{
+            .depth = record_depth,
+            .draw = preparePrimitiveVisualRectSoA(size_x, size_y, color_r, color_g, color_b, color_a, render_x, render_y, record_depth),
+        }, movement_index * 2);
+    }
+    if (!run.entity[slot].eql(scene.player_entity)) return;
+    if (!run.has_facing[slot]) return;
+    const marker = preparePlayerMarkerSoA(
+        size_x,
+        size_y,
+        run.marker_color_r[slot],
+        run.marker_color_g[slot],
+        run.marker_color_b[slot],
+        run.marker_color_a[slot],
+        run.marker_depth_value[slot],
+        run.marker_length[slot],
+        run.marker_depth[slot],
+        run.marker_margin[slot],
+        run.direction[slot],
+        render_x,
+        render_y,
+        position_z,
+    );
+    prep.appendWithSequence(.{ .depth = marker.depth(), .draw = marker }, movement_index * 2 + 1);
 }
 
 pub fn collectDynamicRecords(
@@ -371,92 +480,46 @@ pub fn collectDynamicRecords(
 
     const movement = scene.data.movementBodySliceConst();
     const scope = scene.data.scopeColumnsSliceConst();
-    const visuals = scene.data.primitiveVisualSliceConst();
-    const assets = scene.data.assetReferenceSliceConst();
-    const facings = scene.data.facingSliceConst();
     const visible_chunks = scene.world.visibleChunkRegion();
-    const player_entity = scene.player_entity;
-    const player_entity_index = player_entity.index;
-    const player_entity_generation = player_entity.generation;
-    const max_world_level: u16 = scene.world.maxLevelIndex();
-    // Movement-body dense rows are the collect anchor: scope columns (tier/chunk)
-    // align with movement_index; has_primitive_visual skips movement-only rows
-    // before the deferred slot resolve in renderCollectIndicesForMovement.
-    for (movement.entities, 0..) |entity, movement_index| {
-        const is_player = entity.index == player_entity_index and entity.generation == player_entity_generation;
-        if (!is_player) {
-            const entity_level = scene.data.worldLevelConst(entity) orelse 0;
-            // Window membership (not exact equality) so an entity that fell to a
-            // deeper in-window level (e.g. through a dug hole) still renders, at
-            // its own real depth — matches the dense-layer window this frame
-            // already composites via world/render.zig collectDenseSubmitLayers.
-            if (!scene.world.render_window.levelInWindow(scene.player_level, entity_level, max_world_level)) continue;
-        }
-        if (!entityVisibleForRenderCollect(movement_index, scope, visible_chunks)) continue;
-        if (!movement.has_primitive_visual[movement_index]) continue;
-
-        const collect_indices = scene.data.renderCollectIndicesForMovement(movement, movement_index, visuals.entities.len) orelse continue;
-        const visual_index = collect_indices.visual_index;
-
-        const render_x = math.lerp(
-            movement.previous_x[movement_index],
-            movement.position_x[movement_index],
-            interpolation_alpha,
-        );
-        const render_y = math.lerp(
-            movement.previous_y[movement_index],
-            movement.position_y[movement_index],
-            interpolation_alpha,
-        );
-        const size_x = visuals.size_x[visual_index];
-        const size_y = visuals.size_y[visual_index];
-        if (!visible.overlapsAabb(render_x, render_y, size_x, size_y)) continue;
-
-        if (collect_indices.asset_ref_index) |asset_index| {
-            const asset_ref = assetReferenceAt(assets, asset_index);
-            const prepared = preparePrimitiveVisualSoA(
-                movement,
-                visuals,
-                movement_index,
-                visual_index,
-                render_x,
-                render_y,
-                asset_ref,
-                runtime_assets,
-            );
-            prep.appendAssumeCapacity(.{ .depth = prepared.depth(), .draw = prepared });
-        } else {
-            const depth_band: WorldDepth = @fromBackingInt(@intCast(visuals.depth_values[visual_index]));
-            const record_depth = render_depth.worldZWithOffset(movement.position_z[movement_index], depth_band);
-            prep.appendAssumeCapacity(.{
-                .depth = record_depth,
-                .draw = preparePrimitiveVisualRectSoA(
-                    visuals,
-                    visual_index,
-                    render_x,
-                    render_y,
-                    record_depth,
-                ),
-            });
-        }
-        if (is_player) {
-            if (collect_indices.facing_index) |facing_index| {
-                if (preparePlayerMarkerSoA(
-                    movement,
-                    visuals,
-                    movement_index,
-                    visual_index,
-                    facings.directions[facing_index],
-                    render_x,
-                    render_y,
-                )) |marker| {
-                    prep.appendAssumeCapacity(.{ .depth = marker.depth(), .draw = marker });
+    const bodies = &scene.data.movement_bodies;
+    if (visible_chunks) |region| {
+        if (scene.world.renderWindowLevels(scene.player_level)) |levels| {
+            var level = levels.first;
+            while (level <= levels.last) : (level += 1) {
+                var chunk_y = region.min.y;
+                while (chunk_y < region.max_exclusive.y) : (chunk_y += 1) {
+                    var chunk_x = region.min.x;
+                    while (chunk_x < region.max_exclusive.x) : (chunk_x += 1) {
+                        const run_index = bodies.drawableRunIndex(@intCast(level), chunk_x, chunk_y) orelse continue;
+                        bodies.refreshRunPose(run_index);
+                        const run = bodies.drawableRunSlice(run_index);
+                        // Scalar: a hit branches into a sprite, a rect, or the player marker, each a draw record.
+                        for (run.previous_x, run.position_x, run.previous_y, run.position_y, run.size_x, run.size_y, 0..) |previous_x, position_x, previous_y, position_y, size_x, size_y, slot| {
+                            emitCollectedRow(prep, scene, visible, runtime_assets, interpolation_alpha, run, slot, previous_x, position_x, previous_y, position_y, size_x, size_y);
+                        }
+                    }
+                }
+            }
+            if (scene.data.movementBodyDenseIndex(scene.player_entity)) |player_row| {
+                const player_level: u32 = scope.level[player_row];
+                const outside = player_level < levels.first or player_level > levels.last;
+                if (outside and region.containsChunk(.{ .x = scope.chunk_x[player_row], .y = scope.chunk_y[player_row] })) {
+                    if (movement.has_primitive_visual[player_row]) {
+                        if (bodies.drawableRunIndex(@intCast(player_level), scope.chunk_x[player_row], scope.chunk_y[player_row])) |run_index| {
+                            // The movement row holds its slot. One pose copy; the chunk is not walked.
+                            if (bodies.refreshSlotPose(player_row, run_index)) |slot| {
+                                const run = bodies.drawableRunSlice(run_index);
+                                emitCollectedRow(prep, scene, visible, runtime_assets, interpolation_alpha, run, slot, run.previous_x[slot], run.position_x[slot], run.previous_y[slot], run.position_y[slot], run.size_x[slot], run.size_y[slot]);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     const particles = scene.particles.sliceConst();
+    var particle_sequence = movement.entities.len * 2;
     for (0..particles.len()) |index| {
         if (!particles.renderable(index)) continue;
         const render_x = math.lerp(particles.previous_x[index], particles.position_x[index], interpolation_alpha);
@@ -465,7 +528,8 @@ pub fn collectDynamicRecords(
         const half_size = particle_size * 0.5;
         if (!visible.overlapsAabb(render_x - half_size, render_y - half_size, particle_size, particle_size)) continue;
         const draw = prepareParticleAt(particles, index, render_x, render_y) orelse continue;
-        prep.appendAssumeCapacity(.{ .depth = draw.depth(), .draw = draw });
+        prep.appendWithSequence(.{ .depth = draw.depth(), .draw = draw }, particle_sequence);
+        particle_sequence += 1;
     }
     prep.finalizeDepthBuckets();
 }
@@ -493,8 +557,14 @@ fn submitLayeredWorld(
     prep: *DynamicScenePrep,
     renderer: *Renderer,
     runtime_assets: *const RuntimeAssets,
+    thread_system: ?*ThreadSystem,
 ) !void {
-    try scene.world.syncDenseTileStore(renderer, scene.player_level);
+    const threads: ?GpuTileCopyThreads = if (thread_system) |system| .{
+        .thread_system = system,
+        .tuner = &scene.world.gpu_tile_copy_tuner,
+        .controls = .{},
+    } else null;
+    try scene.world.syncDenseTileStore(renderer, scene.player_level, threads);
     try ensureStaticGeometryCapacity(scene, renderer);
     const interleave_depths = collectDenseInterleaveDepths(scene, prep);
     try scene.world.submitStaticDenseGeometry(renderer, runtime_assets, scene.player_level, interleave_depths);
@@ -512,10 +582,8 @@ fn submitLayeredWorld(
             },
             .dynamic => {
                 const dynamic_range = prep.depth_spans.items[dynamic_span_index - 1];
-                const sorted_indices = prep.sort_indices.items;
-                const records = prep.records.items;
-                for (sorted_indices[dynamic_range.start..dynamic_range.end]) |record_index| {
-                    try submitPreparedDraw(renderer, records[record_index].draw);
+                for (prep.records.items[dynamic_range.start..dynamic_range.end]) |record| {
+                    try submitPreparedDraw(renderer, record.draw);
                 }
                 dynamic_depth = nextDynamicDepth(prep, &dynamic_span_index);
             },
@@ -613,32 +681,39 @@ fn nextDynamicDepth(prep: *const DynamicScenePrep, span_index: *usize) ?i32 {
 }
 
 fn preparePlayerMarkerSoA(
-    movement: ConstMovementBodySlice,
-    visuals: ConstPrimitiveVisualSlice,
-    movement_index: usize,
-    visual_index: usize,
+    size_x: f32,
+    size_y: f32,
+    marker_color_r: f32,
+    marker_color_g: f32,
+    marker_color_b: f32,
+    marker_color_a: f32,
+    marker_depth_value: i32,
+    marker_length: f32,
+    marker_depth: f32,
+    marker_margin: f32,
     facing: Facing,
     render_x: f32,
     render_y: f32,
-) ?PreparedDraw {
-    const marker_depth_band: WorldDepth = @fromBackingInt(@intCast(visuals.marker_depth_values[visual_index]));
-    const marker_order = worldOrder(movement.position_z[movement_index], marker_depth_band);
+    position_z: i32,
+) PreparedDraw {
+    const marker_depth_band: WorldDepth = @fromBackingInt(marker_depth_value);
+    const marker_order = worldOrder(position_z, marker_depth_band);
     return .{ .rect = .{
         .rect = markerRectAt(
             render_x,
             render_y,
             facing,
-            visuals.size_x[visual_index],
-            visuals.size_y[visual_index],
-            visuals.marker_lengths[visual_index],
-            visuals.marker_depths[visual_index],
-            visuals.marker_margins[visual_index],
+            size_x,
+            size_y,
+            marker_length,
+            marker_depth,
+            marker_margin,
         ),
         .color = .{
-            .r = visuals.marker_color_r[visual_index],
-            .g = visuals.marker_color_g[visual_index],
-            .b = visuals.marker_color_b[visual_index],
-            .a = visuals.marker_color_a[visual_index],
+            .r = marker_color_r,
+            .g = marker_color_g,
+            .b = marker_color_b,
+            .a = marker_color_a,
         },
         .order = marker_order,
     } };
@@ -706,23 +781,6 @@ fn markerRectAt(
     };
 }
 
-/// Camera chunk gate before interpolation and draw prep. Uses the world's render
-/// visibility window (same source as sparse tiles). Simulation tier is not consulted
-/// here — render visibility is camera policy only; sim LOD lives in the pipeline.
-/// Callers must set world visibility before collect; when the window is unset,
-/// every entity is skipped. Pixel AABB overlap is applied afterward in the caller.
-fn entityVisibleForRenderCollect(
-    movement_index: usize,
-    scope: ConstScopeColumnsSlice,
-    visible_chunks: ?ActiveRegion,
-) bool {
-    const region = visible_chunks orelse return false;
-    return region.containsChunk(.{
-        .x = scope.chunk_x[movement_index],
-        .y = scope.chunk_y[movement_index],
-    });
-}
-
 fn sortRecordIndexLessThan(records: []const DynamicRenderRecord, lhs_index: usize, rhs_index: usize) bool {
     const lhs = records[lhs_index];
     const rhs = records[rhs_index];
@@ -730,65 +788,99 @@ fn sortRecordIndexLessThan(records: []const DynamicRenderRecord, lhs_index: usiz
     return lhs.sequence < rhs.sequence;
 }
 
-fn testScopeColumns(chunk_x: []const i32, chunk_y: []const i32, tier: []const SimulationTier) ConstScopeColumnsSlice {
-    return .{
-        .entities = &.{},
-        .tier = tier,
-        .chunk_x = chunk_x,
-        .chunk_y = chunk_y,
-        .level = &.{},
-        .stagger_phase = &.{},
-        .always_active = &.{},
-    };
-}
-
-test "render collect chunk gate rejects rows when visibility window is unset" {
-    var chunk_x = [_]i32{0};
-    var chunk_y = [_]i32{0};
-    var tier = [_]SimulationTier{.cognition};
-    const scope = testScopeColumns(&chunk_x, &chunk_y, &tier);
-    try std.testing.expect(!entityVisibleForRenderCollect(0, scope, null));
-}
-
-test "render collect chunk gate uses scope chunk columns only" {
-    var chunk_x = [_]i32{ 0, 4 };
-    var chunk_y = [_]i32{ 0, 4 };
-    var tier = [_]SimulationTier{ .dormant, .cognition };
-    const scope = testScopeColumns(&chunk_x, &chunk_y, &tier);
-    const region = ActiveRegion{
-        .min = .{ .x = 0, .y = 0 },
-        .max_exclusive = .{ .x = 1, .y = 1 },
-    };
-    try std.testing.expect(entityVisibleForRenderCollect(0, scope, region));
-    try std.testing.expect(!entityVisibleForRenderCollect(1, scope, region));
-}
-
-test "render collect chunk gate ignores simulation tier" {
-    var chunk_x = [_]i32{ 0, 0 };
-    var chunk_y = [_]i32{ 0, 0 };
-    var dormant = [_]SimulationTier{.dormant};
-    var cognition = [_]SimulationTier{.cognition};
-    const dormant_scope = testScopeColumns(&chunk_x, &chunk_y, &dormant);
-    const cognition_scope = testScopeColumns(&chunk_x, &chunk_y, &cognition);
-    const region = ActiveRegion{
-        .min = .{ .x = 0, .y = 0 },
-        .max_exclusive = .{ .x = 1, .y = 1 },
-    };
-    try std.testing.expect(entityVisibleForRenderCollect(0, dormant_scope, region));
-    try std.testing.expect(entityVisibleForRenderCollect(0, cognition_scope, region));
+// Scalar: the next source is the permutation. A placed slot stores its own
+// index so a later start skips it. `order[dest]` is the source slot.
+fn placeRecordsInIndexOrder(records: []DynamicRenderRecord, order: []usize) void {
+    std.debug.assert(order.len == records.len);
+    for (0..records.len) |start| {
+        if (order[start] == start) continue;
+        const held = records[start];
+        var dest = start;
+        while (true) {
+            const source = order[dest];
+            order[dest] = dest;
+            if (source == start) {
+                records[dest] = held;
+                break;
+            }
+            records[dest] = records[source];
+            dest = source;
+        }
+    }
 }
 
 test "render collect record sort orders depth then sequence" {
     const unit_rect = Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
     const unit_color = Color{ .r = 1, .g = 1, .b = 1, .a = 1 };
-    const records = [_]DynamicRenderRecord{
-        .{ .depth = 10, .sequence = 2, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(10) } } },
-        .{ .depth = 5, .sequence = 9, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(5) } } },
-        .{ .depth = 10, .sequence = 1, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(10) } } },
+    var prep = DynamicScenePrep.init(std.testing.allocator);
+    defer prep.deinit();
+    try prep.ensureCapacity(4);
+    prep.appendWithSequence(.{ .depth = 10, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(10) } } }, 2);
+    prep.appendWithSequence(.{ .depth = 5, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(5) } } }, 9);
+    prep.appendWithSequence(.{ .depth = 10, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(10) } } }, 1);
+    prep.appendWithSequence(.{ .depth = 30, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(30) } } }, 4);
+    prep.finalizeDepthBuckets();
+
+    const records = prep.records.items;
+    try std.testing.expectEqual(@as(usize, 0), prep.sort_indices.items.len);
+    try std.testing.expectEqual(@as(usize, 4), records.len);
+    try std.testing.expectEqual(@as(i32, 5), records[0].depth);
+    try std.testing.expectEqual(@as(usize, 9), records[0].sequence);
+    try std.testing.expectEqual(@as(i32, 10), records[1].depth);
+    try std.testing.expectEqual(@as(usize, 1), records[1].sequence);
+    try std.testing.expectEqual(@as(i32, 10), records[2].depth);
+    try std.testing.expectEqual(@as(usize, 2), records[2].sequence);
+    try std.testing.expectEqual(@as(i32, 30), records[3].depth);
+    try std.testing.expectEqual(@as(usize, 4), records[3].sequence);
+
+    const spans = prep.depthSpans();
+    try std.testing.expectEqual(@as(usize, 3), spans.len);
+    try std.testing.expectEqual(DynamicDepthRange{ .start = 0, .end = 1, .depth = 5 }, spans[0]);
+    try std.testing.expectEqual(DynamicDepthRange{ .start = 1, .end = 3, .depth = 10 }, spans[1]);
+    try std.testing.expectEqual(DynamicDepthRange{ .start = 3, .end = 4, .depth = 30 }, spans[2]);
+}
+
+test "render collect record sort submit streams reordered records" {
+    const allocator = std.testing.allocator;
+    const unit_rect = Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
+    const unit_color = Color{ .r = 1, .g = 1, .b = 1, .a = 1 };
+    var prep = DynamicScenePrep.init(allocator);
+    defer prep.deinit();
+    try prep.ensureCapacity(2);
+    prep.appendWithSequence(.{ .depth = 10, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(10) } } }, 2);
+    prep.appendWithSequence(.{ .depth = 5, .draw = .{ .rect = .{ .rect = unit_rect, .color = unit_color, .order = .world(5) } } }, 1);
+    prep.finalizeDepthBuckets();
+
+    var meta = try testWorldTilesetMeta();
+    defer meta.deinit();
+    var world = try WorldSystem.initDemoFromMeta(allocator, &meta, 64, 64);
+    defer world.deinit();
+    try world.setVisibleChunksForWorldRect(.{ .x = 0, .y = 0, .w = 128, .h = 128 }, 0, 0);
+    var runtime_assets = RuntimeAssets.init(allocator);
+    setSpriteAvailableForTest(&runtime_assets, .world_tileset, try TextureId.init(1, 1));
+    var renderer = headlessRendererForTest(allocator);
+    defer deinitHeadlessRendererForTest(&renderer);
+    try fakeTileStoreForTest(&renderer, &world);
+    const scene = GameplayScene{
+        .data = undefined,
+        .world = &world,
+        .player_entity = try EntityId.init(0, 1),
+        .player_level = 0,
+        .particles = undefined,
+        .overscan_chunks = 0,
     };
-    try std.testing.expect(sortRecordIndexLessThan(&records, 1, 0));
-    try std.testing.expect(sortRecordIndexLessThan(&records, 2, 0));
-    try std.testing.expect(!sortRecordIndexLessThan(&records, 2, 1));
+
+    const before = renderer.spriteCommandCount();
+    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets, null);
+    const commands = renderer.batch.commands.items;
+    var matched: usize = 0;
+    for (commands[before..]) |command| {
+        if (command.sprite.dest.w != 1 or command.sprite.dest.h != 1) continue;
+        const record = prep.records.items[matched];
+        try std.testing.expectEqual(record.draw.rect.order, command.sprite.order);
+        matched += 1;
+    }
+    try std.testing.expectEqual(prep.records.items.len, matched);
 }
 
 test "layered world merge picks sparse on tie and exhausts either stream" {
@@ -892,7 +984,7 @@ test "dynamic record capacity counts visuals player marker and particles" {
     const player_entity = try EntityId.init(0, 1);
 
     try std.testing.expectEqual(
-        @as(usize, 3),
+        @as(usize, 2),
         dynamicRecordCapacity(.{
             .data = &data,
             .world = &world,
@@ -902,6 +994,173 @@ test "dynamic record capacity counts visuals player marker and particles" {
             .overscan_chunks = 0,
         }),
     );
+}
+
+test "render collect dynamic records follow the visible chunk" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    var world = WorldSystem{
+        .allocator = std.testing.allocator,
+        .width = 64,
+        .height = 64,
+        .tile_size = 32,
+        .chunk_size_tiles = 8,
+    };
+    defer world.deinit();
+    _ = try world.addLevel(0);
+    try world.setVisibleChunksForWorldRect(.{ .x = 0, .y = 0, .w = 32, .h = 32 }, 0, 0);
+
+    const visual: @import("data_system.zig").PrimitiveVisual = .{
+        .size = .{ .x = 1, .y = 1 },
+        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+    const player = try data.createEntity();
+    try data.setMovementBody(player, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+    try data.setFacing(player, .{ .direction = .down });
+    try data.setPrimitiveVisual(player, visual);
+    try data.setSimulationMetadata(player, .{ .chunk = .{ .x = 0, .y = 0 } });
+
+    const near = try data.createEntity();
+    try data.setMovementBody(near, .{ .position = .{ .x = 12, .y = 12 }, .previous_position = .{ .x = 12, .y = 12 } });
+    try data.setPrimitiveVisual(near, visual);
+    try data.setAssetReference(near, .{ .sprite = .demo_tile });
+    try data.setSimulationMetadata(near, .{ .chunk = .{ .x = 0, .y = 0 } });
+
+    const far = try data.createEntity();
+    try data.setMovementBody(far, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+    try data.setPrimitiveVisual(far, visual);
+    try data.setSimulationMetadata(far, .{ .chunk = .{ .x = 4, .y = 4 } });
+
+    var particles = try ParticleSystem.init(std.testing.allocator, .{ .capacity = 1 });
+    defer particles.deinit();
+    try std.testing.expect(particles.emit(.{ .position = .{ .x = 4, .y = 4 }, .start_size = 4, .lifetime = 1 }));
+    const scene = GameplayScene{
+        .data = &data,
+        .world = &world,
+        .player_entity = player,
+        .player_level = 0,
+        .particles = &particles,
+        .overscan_chunks = 0,
+    };
+    try std.testing.expectEqual(@as(usize, 4), dynamicRecordCapacity(scene));
+
+    // The new pose lives only on the movement row until collect refreshes the run.
+    const near_index = data.movementBodyDenseIndex(near).?;
+    const near_body = data.movementBodyPtr(near).?;
+    near_body.position_x.* = 20;
+    near_body.previous_x.* = 20;
+    data.movement_bodies.bumpPoseEpoch();
+    const run_index = data.movement_bodies.drawableRunIndex(0, 0, 0).?;
+    const stale = data.movement_bodies.drawableRunSlice(run_index);
+    var stale_x: f32 = 0;
+    for (stale.movement_index, stale.position_x) |movement_index, position_x| {
+        if (movement_index == near_index) stale_x = position_x;
+    }
+    try std.testing.expectEqual(@as(f32, 12), stale_x);
+    try std.testing.expectEqual(@as(f32, 20), data.movementBodySliceConst().position_x[near_index]);
+
+    var prep = DynamicScenePrep.init(std.testing.allocator);
+    defer prep.deinit();
+    var runtime_assets = RuntimeAssets.init(std.testing.allocator);
+    const visible = VisibleWorldRect.fromCameraRect(.{ .x = 0, .y = 0, .w = 32, .h = 32 }, 0, world.chunk_size_tiles, world.tile_size);
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+    try std.testing.expectEqual(@as(usize, 4), prep.records.items.len);
+    const player_index = data.movementBodyDenseIndex(player).?;
+    const player_visual = recordWithSequence(&prep, player_index * 2);
+    const player_marker = recordWithSequence(&prep, player_index * 2 + 1);
+    const near_visual = recordWithSequence(&prep, near_index * 2);
+    const particle = recordWithSequence(&prep, data.movementBodySliceConst().entities.len * 2);
+    try std.testing.expect(player_visual != null and player_marker != null and near_visual != null and particle != null);
+    try std.testing.expectEqual(player_visual.?.depth, near_visual.?.depth);
+    try std.testing.expectEqual(@as(f32, 20), dynamicRecordX(near_visual.?));
+    try std.testing.expectEqual(@as(usize, 1), player_marker.?.sequence);
+
+    // Run pose and the movement row disagree. Depth comes from the run, which refresh does not rewrite.
+    data.movementBodyPtr(player).?.position_z.* = 15;
+    data.movementBodyPtr(near).?.position_z.* = 15;
+    const synced = data.movement_bodies.drawableRunSlice(run_index);
+    for (synced.movement_index, synced.position_z) |movement_index, position_z| {
+        if (movement_index == near_index or movement_index == 0) try std.testing.expectEqual(@as(i32, 0), position_z);
+    }
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+    const marker_depth = recordWithSequence(&prep, 1).?.depth;
+    const near_depth = recordWithSequence(&prep, near_index * 2).?.depth;
+    try std.testing.expectEqual(render_depth.worldZWithOffset(0, .marker), marker_depth);
+    try std.testing.expectEqual(render_depth.worldZWithOffset(0, .actor), near_depth);
+    try std.testing.expect(marker_depth != render_depth.worldZWithOffset(15, .marker));
+    try std.testing.expect(near_depth != render_depth.worldZWithOffset(15, .actor));
+}
+
+test "collect dynamic records emits an in-window dormant row and drops an out-of-window row" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    var world = WorldSystem{
+        .allocator = std.testing.allocator,
+        .width = 64,
+        .height = 64,
+        .tile_size = 32,
+        .chunk_size_tiles = 8,
+    };
+    defer world.deinit();
+    _ = try world.addLevel(0);
+    try world.setVisibleChunksForWorldRect(.{ .x = 0, .y = 0, .w = 32, .h = 32 }, 0, 0);
+
+    const visual: @import("data_system.zig").PrimitiveVisual = .{
+        .size = .{ .x = 1, .y = 1 },
+        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+    const player = try data.createEntity();
+    try data.setMovementBody(player, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+
+    const in_window = try data.createEntity();
+    try data.setMovementBody(in_window, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+    try data.setPrimitiveVisual(in_window, visual);
+    try data.setSimulationMetadata(in_window, .{ .tier = .dormant, .chunk = .{ .x = 0, .y = 0 } });
+
+    // Same pixel rect as the in-window row, so the chunk window is what drops it.
+    const out_of_window = try data.createEntity();
+    try data.setMovementBody(out_of_window, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+    try data.setPrimitiveVisual(out_of_window, visual);
+    try data.setSimulationMetadata(out_of_window, .{ .tier = .dormant, .chunk = .{ .x = 4, .y = 4 } });
+
+    var particles = try ParticleSystem.init(std.testing.allocator, .{ .capacity = 1 });
+    defer particles.deinit();
+    const scene = GameplayScene{
+        .data = &data,
+        .world = &world,
+        .player_entity = player,
+        .player_level = 0,
+        .particles = &particles,
+        .overscan_chunks = 0,
+    };
+    const scope = data.scopeColumnsSliceConst();
+    const in_window_index = data.movementBodyDenseIndex(in_window).?;
+    const out_of_window_index = data.movementBodyDenseIndex(out_of_window).?;
+    try std.testing.expect(scope.tier[in_window_index] == .dormant);
+    try std.testing.expect(scope.tier[out_of_window_index] == .dormant);
+
+    var prep = DynamicScenePrep.init(std.testing.allocator);
+    defer prep.deinit();
+    var runtime_assets = RuntimeAssets.init(std.testing.allocator);
+    const visible = VisibleWorldRect.fromCameraRect(.{ .x = 0, .y = 0, .w = 32, .h = 32 }, 0, world.chunk_size_tiles, world.tile_size);
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+    try std.testing.expect(recordWithSequence(&prep, in_window_index * 2) != null);
+    try std.testing.expect(recordWithSequence(&prep, out_of_window_index * 2) == null);
+    try std.testing.expectEqual(@as(usize, 1), prep.records.items.len);
+}
+
+fn recordWithSequence(prep: *const DynamicScenePrep, sequence: usize) ?DynamicRenderRecord {
+    for (prep.records.items) |record| if (record.sequence == sequence) return record;
+    return null;
+}
+
+fn dynamicRecordX(record: DynamicRenderRecord) f32 {
+    return switch (record.draw) {
+        .rect => |rect| rect.rect.x,
+        .sprite => |sprite| sprite.dest.x,
+    };
 }
 
 test "sprite command capacity sums the window's sparse tiles, visuals, player, and ui headroom" {
@@ -970,7 +1229,7 @@ test "static geometry capacity covers one span per resident layer" {
 
     // Nothing resident before the first sync.
     try std.testing.expectEqual(@as(usize, 0), staticGeometryCapacity(scene).span_capacity);
-    try world.syncDenseTileStore(&renderer, 0);
+    try world.syncDenseTileStore(&renderer, 0, null);
     const capacity = staticGeometryCapacity(scene);
     try std.testing.expectEqual(@as(usize, 4), capacity.span_capacity);
     try std.testing.expectEqual(capacity.span_capacity * 6, capacity.vertex_capacity);
@@ -1041,11 +1300,11 @@ test "collect dynamic records after structural growth stays within reserve and a
 
     // The capacity formulas track the live grown population, not a stale snapshot.
     try std.testing.expectEqual(
-        data.primitiveVisualSliceConst().entities.len + 1 + particles.activeCount(),
+        data.primitive_visuals.sliceConst().entities.len + 1 + particles.activeCount(),
         dynamicRecordCapacity(scene),
     );
     try std.testing.expectEqual(
-        world.reserveRenderRecords() + data.primitiveVisualSliceConst().entities.len + 1 +
+        world.reserveRenderRecords() + data.primitive_visuals.sliceConst().entities.len + 1 +
             particles.activeCount() + Renderer.k_stacked_state_ui_headroom,
         spriteCommandCapacity(scene),
     );
@@ -1199,6 +1458,265 @@ test "collect dynamic records excludes an entity beyond the render window depth"
 
     // Player + the level-6 entity only; the level-7 entity is dropped.
     try std.testing.expectEqual(@as(usize, 2), prep.records.items.len);
+}
+
+test "collect dynamic records emits the out-of-window player at its drawable slot" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+
+    const visual: @import("data_system.zig").PrimitiveVisual = .{
+        .size = .{ .x = 1, .y = 1 },
+        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+    // Same chunk, outside the level window. The neighbor links first, so the player's slot is not zero.
+    const neighbor = try data.createEntity();
+    try data.setMovementBody(neighbor, .{ .position = .{ .x = 4, .y = 4 }, .previous_position = .{ .x = 4, .y = 4 } });
+    try data.setPrimitiveVisual(neighbor, visual);
+    try data.setWorldLevel(neighbor, 1);
+
+    const player = try data.createEntity();
+    try data.setMovementBody(player, .{ .position = .{ .x = 8, .y = 8 }, .previous_position = .{ .x = 8, .y = 8 } });
+    try data.setPrimitiveVisual(player, visual);
+    try data.setWorldLevel(player, 1);
+
+    var particles = try ParticleSystem.init(std.testing.allocator, .{ .capacity = 1 });
+    defer particles.deinit();
+
+    var world = WorldSystem{
+        .allocator = std.testing.allocator,
+        .width = 64,
+        .height = 64,
+        .tile_size = 32,
+        .chunk_size_tiles = 8,
+    };
+    defer world.deinit();
+    _ = try world.addLevel(0);
+    _ = try world.addLevel(-level_z_step);
+    world.render_window = .{ .levels_below = 0 };
+    try world.setVisibleChunksForWorldRect(.{ .x = 0, .y = 0, .w = 32, .h = 32 }, 0, 0);
+
+    const player_index = data.movementBodyDenseIndex(player).?;
+    const neighbor_index = data.movementBodyDenseIndex(neighbor).?;
+    const run_index = data.movement_bodies.drawableRunIndex(1, 0, 0).?;
+    const run = data.movement_bodies.drawableRunSlice(run_index);
+    try std.testing.expect(run.movement_index[0] == neighbor_index);
+    try std.testing.expect(run.movement_index[1] == player_index);
+
+    // Poses live on the movement rows until collect copies the player's slot.
+    data.movementBodyPtr(neighbor).?.position_x.* = 30;
+    data.movementBodyPtr(player).?.position_x.* = 20;
+    data.movementBodyPtr(player).?.previous_x.* = 20;
+    data.movementBodyPtr(player).?.position_z.* = 4;
+    data.movement_bodies.bumpPoseEpoch();
+    try std.testing.expectEqual(@as(f32, 4), run.position_x[0]);
+    try std.testing.expectEqual(@as(f32, 8), run.position_x[1]);
+
+    const scene = GameplayScene{
+        .data = &data,
+        .world = &world,
+        .player_entity = player,
+        .player_level = 0,
+        .particles = &particles,
+        .overscan_chunks = 0,
+    };
+    var prep = DynamicScenePrep.init(std.testing.allocator);
+    defer prep.deinit();
+    var runtime_assets = RuntimeAssets.init(std.testing.allocator);
+    const visible = VisibleWorldRect.fromCameraRect(.{ .x = 0, .y = 0, .w = 32, .h = 32 }, 0, world.chunk_size_tiles, world.tile_size);
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+
+    const player_visual = recordWithSequence(&prep, player_index * 2) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(f32, 20), dynamicRecordX(player_visual));
+    try std.testing.expectEqual(render_depth.worldZWithOffset(4, .actor), player_visual.depth);
+    try std.testing.expect(recordWithSequence(&prep, neighbor_index * 2) == null);
+    try std.testing.expectEqual(@as(usize, 1), prep.records.items.len);
+    // The neighbor row was not refreshed. A walk of the chunk would have copied 30.
+    try std.testing.expectEqual(@as(f32, 4), run.position_x[0]);
+    try std.testing.expectEqual(@as(f32, 20), run.position_x[1]);
+}
+
+fn expectCollectedAppearance(
+    prep: *const DynamicScenePrep,
+    movement_index: usize,
+    sprite_source: ?Rect,
+    size_x: f32,
+    size_y: f32,
+    tint: Color,
+    marker_y: f32,
+) !void {
+    const visual = recordWithSequence(prep, movement_index * 2) orelse return error.TestExpectedEqual;
+    const marker = recordWithSequence(prep, movement_index * 2 + 1) orelse return error.TestExpectedEqual;
+    switch (visual.draw) {
+        .sprite => |sprite| {
+            const expected = sprite_source orelse return error.TestExpectedEqual;
+            try std.testing.expectEqual(size_x, sprite.dest.w);
+            try std.testing.expectEqual(size_y, sprite.dest.h);
+            try std.testing.expectEqual(tint.r, sprite.tint.r);
+            try std.testing.expectEqual(tint.g, sprite.tint.g);
+            try std.testing.expectEqual(tint.b, sprite.tint.b);
+            try std.testing.expectEqual(tint.a, sprite.tint.a);
+            const source = sprite.source orelse return error.TestExpectedEqual;
+            try std.testing.expectEqual(expected.x, source.x);
+            try std.testing.expectEqual(expected.y, source.y);
+            try std.testing.expectEqual(expected.w, source.w);
+            try std.testing.expectEqual(expected.h, source.h);
+        },
+        .rect => |rect| {
+            if (sprite_source != null) return error.TestExpectedEqual;
+            try std.testing.expectEqual(size_x, rect.rect.w);
+            try std.testing.expectEqual(size_y, rect.rect.h);
+            try std.testing.expectEqual(tint.r, rect.color.r);
+            try std.testing.expectEqual(tint.g, rect.color.g);
+            try std.testing.expectEqual(tint.b, rect.color.b);
+            try std.testing.expectEqual(tint.a, rect.color.a);
+        },
+    }
+    switch (marker.draw) {
+        .rect => |rect| try std.testing.expectEqual(marker_y, rect.rect.y),
+        .sprite => return error.TestExpectedEqual,
+    }
+}
+
+test "collect dynamic records reads appearance from the drawable run" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+
+    const position_x: f32 = 8;
+    const position_y: f32 = 8;
+    const first_size_x: f32 = 16;
+    const first_size_y: f32 = 20;
+    const first_tint = Color{ .r = 0.2, .g = 0.4, .b = 0.6, .a = 0.8 };
+    const first_marker_length: f32 = 6;
+    const first_marker_depth: f32 = 3;
+    const first_marker_margin: f32 = 2;
+    const entity = try data.createEntity();
+    try data.setMovementBody(entity, .{
+        .position = .{ .x = position_x, .y = position_y },
+        .previous_position = .{ .x = position_x, .y = position_y },
+    });
+    try data.setFacing(entity, .{ .direction = .up });
+    try data.setAssetReference(entity, .{ .sprite = .grim_characters, .atlas_entry_id = 0 });
+    try data.setPrimitiveVisual(entity, .{
+        .size = .{ .x = first_size_x, .y = first_size_y },
+        .color = first_tint,
+        .marker_color = .{ .r = 0.1, .g = 0.2, .b = 0.3, .a = 1 },
+        .marker_length = first_marker_length,
+        .marker_depth = first_marker_depth,
+        .marker_margin = first_marker_margin,
+    });
+
+    var particles = try ParticleSystem.init(std.testing.allocator, .{ .capacity = 1 });
+    defer particles.deinit();
+
+    var world = WorldSystem{
+        .allocator = std.testing.allocator,
+        .width = 64,
+        .height = 64,
+        .tile_size = 32,
+        .chunk_size_tiles = 8,
+    };
+    defer world.deinit();
+    _ = try world.addLevel(0);
+    const chunk_pixels: f32 = @as(f32, @floatFromInt(world.chunk_size_tiles)) * world.tile_size;
+    const camera = Rect{ .x = 0, .y = 0, .w = chunk_pixels * 2, .h = chunk_pixels };
+    try world.setVisibleChunksForWorldRect(camera, 0, 0);
+    const region = world.visibleChunkRegion() orelse return error.TestExpectedEqual;
+    try std.testing.expect(region.containsChunk(.{ .x = 0, .y = 0 }));
+    try std.testing.expect(region.containsChunk(.{ .x = 1, .y = 0 }));
+
+    var runtime_assets = RuntimeAssets.init(std.testing.allocator);
+    setSpriteAvailableForTest(&runtime_assets, .grim_characters, try TextureId.init(1, 1));
+    try setSpriteAtlasMetadataForTest(&runtime_assets, .grim_characters);
+    defer deinitAtlasMetadataForTest(&runtime_assets, .grim_characters);
+    const scene = GameplayScene{
+        .data = &data,
+        .world = &world,
+        .player_entity = entity,
+        .player_level = 0,
+        .particles = &particles,
+        .overscan_chunks = 0,
+    };
+    const visible = VisibleWorldRect.fromCameraRect(camera, 0, world.chunk_size_tiles, world.tile_size);
+    const movement_index = data.movementBodyDenseIndex(entity).?;
+    const atlas_source = runtime_assets.spriteAtlasMeta(.grim_characters).?.sourceRectForId(0) orelse return error.TestExpectedEqual;
+    const first_source = Rect{
+        .x = atlas_source.x,
+        .y = atlas_source.y,
+        .w = atlas_source.w,
+        .h = atlas_source.h,
+    };
+    const first_marker_y = markerRectAt(
+        position_x,
+        position_y,
+        .up,
+        first_size_x,
+        first_size_y,
+        first_marker_length,
+        first_marker_depth,
+        first_marker_margin,
+    ).y;
+
+    var prep = DynamicScenePrep.init(std.testing.allocator);
+    defer prep.deinit();
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+    try expectCollectedAppearance(&prep, movement_index, first_source, first_size_x, first_size_y, first_tint, first_marker_y);
+
+    data.primitive_visuals.set(0, .{
+        .size = .{ .x = 4, .y = 4 },
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 1 },
+        .marker_color = .{ .r = 1, .g = 0, .b = 0, .a = 1 },
+        .marker_length = 1,
+        .marker_depth = 1,
+        .marker_margin = 0,
+    });
+    data.facings.setDirection(0, .down);
+    data.asset_refs.set(0, .{ .sprite = .grim_characters, .atlas_entry_id = 4096 });
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+    try expectCollectedAppearance(&prep, movement_index, first_source, first_size_x, first_size_y, first_tint, first_marker_y);
+
+    const next_size_x: f32 = 24;
+    const next_size_y: f32 = 30;
+    const next_tint = Color{ .r = 0.9, .g = 0.1, .b = 0.2, .a = 0.7 };
+    const next_marker_length: f32 = 8;
+    const next_marker_depth: f32 = 5;
+    const next_marker_margin: f32 = 1;
+    try data.setPrimitiveVisual(entity, .{
+        .size = .{ .x = next_size_x, .y = next_size_y },
+        .color = next_tint,
+        .marker_color = .{ .r = 0.3, .g = 0.4, .b = 0.5, .a = 1 },
+        .marker_length = next_marker_length,
+        .marker_depth = next_marker_depth,
+        .marker_margin = next_marker_margin,
+    });
+    try data.setFacing(entity, .{ .direction = .down });
+    try data.setAssetReference(entity, .{ .sprite = .grim_items });
+    const next_marker_y = markerRectAt(
+        position_x,
+        position_y,
+        .down,
+        next_size_x,
+        next_size_y,
+        next_marker_length,
+        next_marker_depth,
+        next_marker_margin,
+    ).y;
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+    try expectCollectedAppearance(&prep, movement_index, null, next_size_x, next_size_y, next_tint, next_marker_y);
+
+    try data.setSimulationMetadata(entity, .{ .chunk = .{ .x = 1, .y = 0 } });
+    data.primitive_visuals.set(0, .{
+        .size = .{ .x = 3, .y = 3 },
+        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        .marker_color = .{ .r = 0, .g = 1, .b = 0, .a = 1 },
+        .marker_length = 2,
+        .marker_depth = 2,
+        .marker_margin = 0,
+    });
+    data.facings.setDirection(0, .left);
+    data.asset_refs.set(0, .{ .sprite = .grim_characters, .atlas_entry_id = 0 });
+    try collectDynamicRecords(&prep, scene, visible, &runtime_assets, 1);
+    try expectCollectedAppearance(&prep, movement_index, null, next_size_x, next_size_y, next_tint, next_marker_y);
 }
 
 fn setSpriteAvailableForTest(runtime_assets: *RuntimeAssets, id: manifest.SpriteAssetId, texture: TextureId) void {
@@ -1384,6 +1902,7 @@ fn deinitHeadlessRendererForTest(renderer: *Renderer) void {
     renderer.tile_stores.deinit(allocator);
     renderer.tile_merge_spans.deinit(allocator);
     renderer.tile_merge_values.deinit(allocator);
+    renderer.tile_merge_ops.deinit(allocator);
 }
 
 fn testWorldTilesetMeta() !WorldTilesetMeta {
@@ -1436,7 +1955,7 @@ test "a visible sparse tile at a deeper in-window level produces a second dense 
         .overscan_chunks = 0,
     };
 
-    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets);
+    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets, null);
 
     try std.testing.expectEqual(@as(usize, 2), renderer.static_groups.items.len);
     try std.testing.expectEqual(Material.tilemap, renderer.static_groups.items[0].material);
@@ -1486,7 +2005,7 @@ test "window sparse depths cut dense composites at any in-window level; a sparse
     };
 
     // Outside the window: one composite draw for both levels.
-    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets);
+    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets, null);
     try std.testing.expectEqual(@as(usize, 2), world.maxDenseSubmitDrawCount());
     try std.testing.expectEqual(@as(usize, 1), renderer.static_groups.items.len);
 
@@ -1495,7 +2014,7 @@ test "window sparse depths cut dense composites at any in-window level; a sparse
     renderer.tile_stores.items[0].pending_spans.clearRetainingCapacity();
     renderer.tile_stores.items[0].pending_values.clearRetainingCapacity();
     try world.setVisibleChunksForWorldRect(far, 0, 0);
-    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets);
+    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets, null);
     try std.testing.expectEqual(@as(usize, 2), renderer.static_groups.items.len);
 }
 
@@ -1551,7 +2070,7 @@ test "dense composite bucketing keeps every needed cut regardless of how many re
 
     // One composite draw per resident layer: every one of the `num_gaps` cuts
     // survived despite 3x as many raw candidate depths feeding the collector.
-    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets);
+    try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets, null);
     try std.testing.expectEqual(@as(usize, level_count), renderer.static_groups.items.len);
 }
 
@@ -1617,7 +2136,7 @@ test "a warmed layered-world frame allocates nothing across a pan and a level ch
             .particles = undefined,
             .overscan_chunks = 0,
         };
-        try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets);
+        try submitLayeredWorld(scene, &prep, &renderer, &runtime_assets, null);
         // The frame copy pass drains the store's queued uploads.
         renderer.tile_stores.items[0].pending_spans.clearRetainingCapacity();
         renderer.tile_stores.items[0].pending_values.clearRetainingCapacity();

@@ -86,16 +86,16 @@ the detected machine's measured floor, not from one host's numbers.
 
 ### Constraints
 
-- Threading and the wake protocol: `.grok/rules/threading.md`; a `ThreadSystem` change
+- Threading and the wake protocol: `.cursor/rules/threading.mdc`; a `ThreadSystem` change
   merges only after a clean ThreadSanitizer run (§ Verification and diagnostics).
 - Thresholds derive from the cost of the operation they gate, never world size
-  (`.grok/rules/budgets-capacities.md`); a change to one states its benefit against
+  (`.cursor/rules/budgets-capacities.mdc`); a change to one states its benefit against
   hot-path cost and determinism.
-- Serial == threaded results (`.grok/rules/tests-benchmarks.md`); calibration reads
+- Serial == threaded results (`.cursor/rules/tests-benchmarks.mdc`); calibration reads
   only timing and never changes simulation results.
 - No calibration cache file (slice 50, owner 2026-10-15): the engine measures at run time.
-- Cost model before code (`.grok/rules/engine-design.md` § Cost model); validation modes
-  and targeted groups: `.grok/rules/build-validation.md`.
+- Cost model before code (`.cursor/rules/engine-design.mdc` § Cost model); validation modes
+  and targeted groups: `.cursor/rules/build-validation.mdc`.
 
 ### Checklist
 

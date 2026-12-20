@@ -25,6 +25,7 @@ The full model is in [architecture](docs/architecture.md).
 - **Breaking things, with building still ahead** — digging, ramps, and objects you can destroy. Cave-ins, explosions, and construction are still ahead.
 - **A steady pace** — the world advances sixty times a second, so the frame rate does not decide what happens.
 - **The same result on one core or many** — the same actions produce the same world however the work is split.
+- **Far away, people think less often** — distance lowers how often they think. It does not stop them, and the world around them keeps moving.
 - **Work stays local** — digging costs the ground you touched, not the whole map.
 - **Art and audio you can swap** — pictures and sounds live in packed atlases, so new content does not take new code.
 - **Keyboard and gamepad** — menus, pause, dig, move, and interact. Unplugging the pad, or leaving play, lets go of whatever you were holding.
@@ -33,7 +34,6 @@ The full model is in [architecture](docs/architecture.md).
 
 ## Where it is headed
 
-- Far away, people think less often instead of stopping, and the world around them keeps moving.
 - Several worlds at once, opened and closed in play, each with its own people and ground.
 - Menus, buttons, and a HUD that share one theme.
 
@@ -45,8 +45,9 @@ Setup, input, rendering, assets, and simulation are listed under Documentation.
 - SDL3, SDL3_ttf, and SDL3_mixer
 - Shader toolchain: `glslc`; `spirv-cross` on macOS; `spirv-cross` and `dxc`
   on Windows
-- Python 3 for the lint steps in `zig build verify` (Pillow only for atlas
-  packing and art tools)
+- Python 3.10 or later for the lint steps in `zig build verify` (Pillow
+  also when `source_assets/` is present, and for atlas packing and art
+  tools)
 
 Linux and macOS use system development packages. Windows can fetch pinned SDL
 packages through the build. See [setup](docs/setup.md) for platform notes.
@@ -117,7 +118,7 @@ Generated output lives under `zig-out/` and should not be committed.
 - [Rendering, Assets, And Shaders](docs/rendering-assets-shaders.md)
 - [Atlas Asset Workflow](docs/atlas-asset-workflow.md)
 - [Simulation Tiers And Pipeline](docs/simulation-tiers-and-pipeline.md)
-- [Rules](.grok/rules/) (coding standards, one file per topic)
+- [Rules](.cursor/rules/) (coding standards, one file per topic)
 - [Roadmap](docs/framework-implementation-slices.md) (implementation slices)
 - [Changelogs](docs/changelogs/) and [module reviews](docs/reviews/)
 

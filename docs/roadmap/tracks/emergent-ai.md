@@ -7,7 +7,7 @@ Goal: emergent NPC behavior (perception, memory, feelings, and utility
 arbitration) on top of the navigation substrate, with many emotions and
 decisions defined as content. Cognition runs for every agent in every world;
 distance from the observer lowers its tick rate, never stops it (Slice 75,
-`.grok/rules/engine-design.md` § Target scale). Hot paths stay
+`.cursor/rules/engine-design.mdc` § Target scale). Hot paths stay
 allocation-free and deterministic (serial == threaded, scalar == SIMD).
 
 **Track status (code-authoritative):**
@@ -36,7 +36,7 @@ allocation-free and deterministic (serial == threaded, scalar == SIMD).
 | Posts / guard | 71A | Open (after 73) | Patrol / follow / guard, help call; `patrol` markers wired |
 | Cover-aware movement | 71C | Open (after 73) | Cover goals for flee and ranged pursue; `cover` markers wired |
 | AI selling | 71D | Open (after 73) | `trade` behavior; closes forage → sell |
-| Far simulation | 75 | Open | Cognition at slower ticks far from the observer, in every world |
+| Far simulation | 75 | Landed (archive) | Cognition at slower ticks far from the observer, in every world |
 
 ### Cognition redesign
 
@@ -44,7 +44,7 @@ The owner's cognition redesign (2026-10-08) is
 [Slice 73](../slices/slice-73.md): drives and behaviors defined by data
 with counts from content, no per-drive or per-behavior code, sparse
 couplings and per-archetype behavior sets, a data-driven task layer under
-utility selection, and the `.grok/rules/simulation.md` § AI and affect
+utility selection, and the `.cursor/rules/simulation.mdc` § AI and affect
 edit, keeping utility scoring, sticky selection, and hysteresis drives.
 Slices 42, 55, 56, 61, 63, 68B, 71A, 71C, and 71D add their drives and
 behaviors on it.
@@ -69,5 +69,5 @@ markers, then memory-ring contacts; cohere reads the shared spatial index.
 
 Track-wide contracts (component stores, SIMD-first processors, scalar
 events, utility + sticky selection, optional signal components) are rules
-in `.grok/rules/simulation.md`, `.grok/rules/threading.md`, and
-`.grok/rules/memory-performance.md`.
+in `.cursor/rules/simulation.mdc`, `.cursor/rules/threading.mdc`, and
+`.cursor/rules/memory-performance.mdc`.

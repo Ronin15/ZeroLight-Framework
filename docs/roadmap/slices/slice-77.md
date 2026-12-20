@@ -1,6 +1,6 @@
 ## Slice 77: Explosions
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 88](slice-88.md) (structural-share deferral), [Slice 64G](slice-64g.md), [Slice 76](slice-76.md) · Track: [Gameplay direction](../tracks/gameplay-direction.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 88](../archive/slice-88.md) (structural-share deferral), [Slice 64G](slice-64g.md), [Slice 76](slice-76.md) · Track: [Gameplay direction](../tracks/gameplay-direction.md)
 
 **Status: not started.** Owner direction 2026-10-09: explosions belong to
 the destructible controller.
@@ -29,14 +29,14 @@ up the same step.
 
 ### Architecture notes
 
-- Owner: `DestructibleController` (`.grok/rules/simulation.md` §
+- Owner: `DestructibleController` (`.cursor/rules/simulation.mdc` §
   Controllers and processors); entity hits go through deferred structural
   commands, never direct store mutation.
 - Region cost follows the region, never level size, depth, or world count;
   terrain writes go through the dense path on the thread system
-  (`.grok/rules/engine-design.md`, `.grok/rules/threading.md`).
-- Never refused for capacity (`.grok/rules/budgets-capacities.md`);
-  deterministic (`.grok/rules/simulation.md` § Determinism).
+  (`.cursor/rules/engine-design.mdc`, `.cursor/rules/threading.mdc`).
+- Never refused for capacity (`.cursor/rules/budgets-capacities.mdc`);
+  deterministic (`.cursor/rules/simulation.mdc` § Determinism).
 
 ### Checklist
 
@@ -50,9 +50,9 @@ up the same step.
 - [ ] Entities in the region hit through deferred commands; required events
       reserved before the step.
 - [ ] Explosion entity commands past the structural share defer through
-      [Slice 88](slice-88.md)'s deferral (docs audit M7); test: an over-share
+      [Slice 88](../archive/slice-88.md)'s deferral (docs audit M7); test: an over-share
       explosion defers its entity commands and the step succeeds
-      (`.grok/rules/budgets-capacities.md`).
+      (`.cursor/rules/budgets-capacities.mdc`).
 - [ ] Downstream reactions take an explosion without a per-cell event cap.
 - [ ] The explosion writer reserves its nav record before its write and records
       every applied write on every exit path, as the dig stage does.

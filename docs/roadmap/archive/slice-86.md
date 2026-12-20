@@ -1,6 +1,6 @@
 ## Slice 86: Collision Subsystem Pass
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 83](slice-83.md) (layout and tuners), [Slice 84](slice-84.md) (branch order) · Related: [Slice 71B](../slices/slice-71b.md) (the static structure's 64B row), [Slice 72](../slices/slice-72.md) D1 (destructible resolve), [Slice 75](../slices/slice-75.md) (collision fidelity per band) · Track: standalone (engine core; [Engine-Core Overhaul](../../framework-implementation-slices.md#engine-core-overhaul))
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 83](slice-83.md) (layout and tuners), [Slice 84](slice-84.md) (branch order) · Related: [Slice 71B](../slices/slice-71b.md) (the static structure's 64B row), [Slice 72](../slices/slice-72.md) D1 (destructible resolve), [Slice 75](slice-75.md) (collision fidelity per band) · Track: standalone (engine core; [Engine-Core Overhaul](../../framework-implementation-slices.md#engine-core-overhaul))
 
 **Status: landed.** Owner direction 2026-10-11: collision as a whole
 subsystem against the current cost model and rules. 71B.1's collision queries
@@ -17,7 +17,7 @@ meet their pass. Tier-toggle trigger refresh and static query hit rows
 landed in `f027f48`. Range slots meet the bench's `2 * H(ranges)` bound by
 attribution (geometric slack plus slots a retune keeps; not a 3× cap).
 Tuned-versus-control runs after slice 89 match or beat the best control
-within spread. Rows at rest moved to [Slice 75](../slices/slice-75.md) for
+within spread. Rows at rest moved to [Slice 75](slice-75.md) for
 the inert-row step after 88. `zig build verify` passed.
 
 Goal: each body's broadphase work follows its local same-level density,
@@ -76,23 +76,23 @@ the current bench.
 ### Architecture notes
 
 - Per-item work that grows (gather, sort) threads; main keeps only the
-  ordered merge (`.grok/rules/threading.md`).
+  ordered merge (`.cursor/rules/threading.mdc`).
 - Work per body follows what is near it on its own level, never the level's
-  height or the level count (`.grok/rules/engine-design.md` § Cost model).
+  height or the level count (`.cursor/rules/engine-design.mdc` § Cost model).
 - Rows at rest cost work only when they change; static rows change only
-  through structural commands (`.grok/rules/simulation.md`).
+  through structural commands (`.cursor/rules/simulation.mdc`).
 - Contact streams are deterministic from range order and sized to the pair
-  bound at the seam (`.grok/rules/threading.md`,
-  `.grok/rules/budgets-capacities.md`).
+  bound at the seam (`.cursor/rules/threading.mdc`,
+  `.cursor/rules/budgets-capacities.mdc`).
 - The static split landed in `b126599`. Solid static×static pairs are not
   contacts. A static trigger over a static keeps its trigger event (`collision_response.zig:691-693`). Dynamic × static capacity terms from 61
   and 62 stay.
 - A static body moves only through structural commands
-  (`.grok/rules/simulation.md` § Controllers and processors); a Debug
+  (`.cursor/rules/simulation.mdc` § Controllers and processors); a Debug
   verification catches an out-of-band move.
 - Static-hit overlap runs in the query's worker ranges
   (`writeStaticHitContacts`). Main merges those range windows
-  (`.grok/rules/threading.md`).
+  (`.cursor/rules/threading.mdc`).
 - From [72](../slices/slice-72.md) D1: the destructible resolve answered by the
   shared static-collider query. From 75: collision fidelity per band.
 
@@ -108,7 +108,7 @@ the current bench.
       sorted by `(min_x, min_y, entity)` (`:1059`) with no level key, and the
       proxies stay in gather order, so every 4-lane candidate block is a
       `gatherFloat4` through it (`:752-757`, `:877-882`) (contiguity audit H2;
-      `.grok/rules/memory-performance.md` § Data-oriented design). A level
+      `.cursor/rules/memory-performance.mdc` § Data-oriented design). A level
       key alone leaves the tall shape failing (derived); the order is this
       slice's design. Measured: the per-body growth in `collision-tall` and
       `collision-stacked` above. Pass: time per body flat in aspect and in
@@ -141,7 +141,7 @@ the current bench.
       makes `TriggerStore.refresh` (`collision_triggers.zig:1672`)
       re-resolve every stored pair's rows and emit bits, so one entity
       crossing `allowsCollision` costs O(T) in stored pairs (local change at
-      world cost, `.grok/rules/engine-design.md` § Cost model). Pass: a
+      world cost, `.cursor/rules/engine-design.mdc` § Cost model). Pass: a
       toggle's refresh work follows the toggled entities' pairs;
       `collision-static-triggers` asserts each measured step refreshes
       `flipped_pairs`, not every stored pair, and its pass shape is refresh
@@ -160,7 +160,7 @@ the current bench.
       never lowered; measured 66.6 KB at 65,536 statics and 226-438 KB at
       4,096 trigger pairs, about 15-20 MB derived (not measured) for a
       10,000-static query. Memory then follows the widest past query, not what
-      exists (`.grok/rules/engine-design.md` § Cost model). Pass: rows are a
+      exists (`.cursor/rules/engine-design.mdc` § Cost model). Pass: rows are a
       fixed window or a decaying high water; `static_hit_rows=` in
       `collision-static-triggers` follows the live query
       (`checkSlotRecords` fails past `staticQueryHitLimit` of that slot's
@@ -196,7 +196,7 @@ the current bench.
       shape the retune followed. These runs met the bound. The excess over
       3× is that slack plus the retained retune slots. The pass is the
       bound, not a 3× cap.
-- [x] Rows at rest routed to [75](../slices/slice-75.md). The pass is not
+- [x] Rows at rest routed to [75](slice-75.md). The pass is not
       met here: an inert row in a collision tier is gathered, sorted, and
       swept every step (measured axis in Current foundation). 75's collision
       item owns the pass, in the inert-row step after slice 88.
@@ -220,13 +220,13 @@ the current bench.
       entity-index order (`:669-683`) and `sync` relinks from the free pools,
       so a cell's entries are adjacent only when its statics hold consecutive
       entity indices and no sync has relinked them
-      (`.grok/rules/memory-performance.md` § Data-oriented design). Failure
+      (`.cursor/rules/memory-performance.mdc` § Data-oriented design). Failure
       scenario (derived): a dense base (16 statics per chunk) built in
       interleaved order, or walls built and torn down in play: every agent's
       box query pays a scattered entry load and a scattered row gather per
       listed static, every step. Pass: a box query and a chunk's row walk read
       contiguous runs; a static change re-derives only its own chunks at
-      `sync` (`.grok/rules/budgets-capacities.md`); `steering-static-dense`
+      `sync` (`.cursor/rules/budgets-capacities.mdc`); `steering-static-dense`
       gains interleaved-creation and churned variants whose per-agent query
       cost matches the chunk-ordered one. Steering (85) and nav are the
       consumers; the path registry item and the two items below build on this
@@ -356,7 +356,7 @@ the current bench.
       `nav_evict` jobs (`pathfinding/eviction.zig:250`, `:303`) and the cold
       `evictLevel` (`:60`) walk each changed key's linked list; the site's
       verdict names the pointer chase (`eviction.zig:301-302`)
-      (`.grok/rules/memory-performance.md` § Data-oriented design, § Hot
+      (`.cursor/rules/memory-performance.mdc` § Data-oriented design, § Hot
       paths). Failure scenario: after publish churn, an explosion's
       multi-chunk change evicts through scattered entries. Pass: eviction
       reads each key's registrations as one contiguous run. Landed with the
@@ -368,7 +368,7 @@ the current bench.
       The consumer streams packed columns; that item is below.
       Failure: it dispatches one item per fixed band (`collision_response.zig:296`,
       `:307`; at most `max_bands` 64, `:56`), a fixed partition count whose work
-      varies behind it (`.grok/rules/threading.md`: "A stage's items are units
+      varies behind it (`.cursor/rules/threading.mdc`: "A stage's items are units
       whose count tracks its work (runs, keys, rows), never a fixed partition
       count whose work varies behind it"). Failure scenario: a step of 16 intents
       and one of 16,384 both dispatch at most 64 items (one per band), and a
@@ -407,14 +407,14 @@ the current bench.
       `pdq`, O(E log(E/64)) on an already-settled order, where `buildDirect`
       (`collision.zig:726-731`) sorts the three runs separately and merges them
       (`mergeIntoSorted`, `:731-732`), O(E) on a warm order
-      (`.grok/rules/engine-design.md` § Cost model). Measured (scratch
+      (`.cursor/rules/engine-design.mdc` § Cost model). Measured (scratch
       comparison count, not a bench group): 14 / 17 / 21 comparisons per item
       at n = 4K / 32K / 256K, against a flat 2 for the merge. Pass: each band
       sorts each run and merges them (a merge buffer with its reserve and a
       `FailingAllocator` proof), measured by the collision bench groups at warm
       shapes, serial and threaded.
 - [x] After the item above, collision has one path. Landed in `5595275`.
-      (`.grok/rules/tests-benchmarks.md` § Test and production code, point
+      (`.cursor/rules/tests-benchmarks.mdc` § Test and production code, point
       1). Delete `updateDirect` (`collision.zig:628`), `buildDirect` (`:704`),
       `buildBroadphaseCandidatesDirect` (`:1045`), the no-worker branch in
       `update` (`:587-588`), and the test helper `buildForTest` (`:1697`, which
@@ -426,12 +426,12 @@ the current bench.
       their own window.
       (lands with the response gather rework, which edits the same run;
       `collision_response.zig:270`, the `else` of `withWorkers`;
-      `.grok/rules/tests-benchmarks.md` § Test and production code, point
+      `.cursor/rules/tests-benchmarks.mdc` § Test and production code, point
       1). Pass: it is removed after a cost check that the stage run inline
       does no worse (`collision-response-stage`, serial and inline, same
       mode).
 - [x] Benches at the worst-case shapes (thin, tall, deep, dense), with the
-      shape asserts landing with each fix (`.grok/rules/tests-benchmarks.md`).
+      shape asserts landing with each fix (`.cursor/rules/tests-benchmarks.mdc`).
       Debug tuned, fixed 4,096 bodies except stacked, which grows levels:
       tall per body 340 / 346 / 307 ns at aspect 1 / 16 / 256; thin 326 /
       319 / 281 ns; stacked 588 / 329 / 286 ns at 1 / 4 / 16 levels
@@ -442,7 +442,7 @@ the current bench.
       tall, and inert fixtures; allocation-free warmed step. Contact parity
       across range sizes and worker counts, the tall and cross-level layout
       in `fillReferenceLayout`, and the warmed allocation-free step are in
-      `collision.zig`. The inert fixture is [75](../slices/slice-75.md)'s
+      `collision.zig`. The inert fixture is [75](slice-75.md)'s
       collision item.
 - [x] Docs: `docs/architecture.md` collision and response. The pipeline
       stage list matches `stage_order` (`collision_scope_gather` →
@@ -465,7 +465,7 @@ the current bench.
       production tuned case matches or beats its best control within spread
       at the size where that stage threads. One-rep gaps over 10% were rerun
       at 3 reps
-      (`.grok/rules/tests-benchmarks.md` § Benchmarks) and are noise. The
+      (`.cursor/rules/tests-benchmarks.mdc` § Benchmarks) and are noise. The
       one-rep +20% and +14% did not survive that rerun. No tuner item.
       - `collision` 10000, 3 reps of tuned and large-range: tuned median
         2.21 ms, spread 0.9%, 23/23; large-range median 2.43 ms, spread
@@ -500,7 +500,7 @@ the current bench.
         aspect 256 serial 3.64 ms, tuned 999.9 µs.
 - [x] `production-step` ordered merge: collision main time is the ordered
       merge only, the checked gather-and-sort item. Flat in inert rows is
-      [75](../slices/slice-75.md)'s collision item, in the inert-row step
+      [75](slice-75.md)'s collision item, in the inert-row step
       after slice 88.
 - [x] Static split (if the gate passes): identical filtered contacts and
       response outcomes across every fixture and worker configuration;

@@ -59,14 +59,14 @@ content across world sizes.
 ### Architecture notes
 
 - No `stage_order`, `PipelineResource`, or `stageContract()` change.
-- Growth points (`.grok/rules/memory-performance.md`): population storage
+- Growth points (`.cursor/rules/memory-performance.mdc`): population storage
   in `syncPopulationCapacity`; per-frame render storage on the main thread
   before the threaded emit; gates compare stored logical limits.
-- Storage follows content (`.grok/rules/budgets-capacities.md`): a
+- Storage follows content (`.cursor/rules/budgets-capacities.mdc`): a
   world-extent sizing item is rewritten to size by content, or moved into
   64G, never landed as extent sizing.
 - New growth and drop counters log once and are perf metrics
-  (`.grok/rules/zig-style.md`).
+  (`.cursor/rules/zig-style.mdc`).
 - Each item lands with its tests and bench run; cross-slice text edits land
   in the same change as their item.
 
@@ -171,7 +171,7 @@ content across world sizes.
 - [ ] Every capacity-dependent-behavior site is fixed or justified at its
       site.
 - [ ] Every item that can move a hot path is benched before and after on
-      adjacent commits (`.grok/rules/tests-benchmarks.md`) with no
+      adjacent commits (`.cursor/rules/tests-benchmarks.mdc`) with no
       regression beyond run-to-run spread; new groups record baselines.
 - [ ] `footprint-*` at three world sizes shows memory following content, not
       extent, before and after F and G; numbers in the landing commits.

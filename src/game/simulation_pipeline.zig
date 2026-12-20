@@ -80,17 +80,21 @@ const affect_events_per_row_max = @import("simulation.zig").affect_events_per_ro
 const ActionIntent = @import("simulation.zig").ActionIntent;
 const action_intent_live_capacity = @import("simulation.zig").action_intent_live_capacity;
 const pipeline_structural_event_share = @import("simulation.zig").pipeline_structural_event_share;
+const max_structural_events_per_create = @import("data_system.zig").max_structural_events_per_create;
 const defaultStimulusIntensity = @import("simulation.zig").defaultStimulusIntensity;
 const stimulus_deferred_capacity = @import("simulation.zig").stimulus_deferred_capacity;
 const stimulus_live_capacity = @import("simulation.zig").stimulus_live_capacity;
 const stimulus_max_impacts_per_step = @import("simulation.zig").stimulus_max_impacts_per_step;
 const StructuralCommand = @import("data_system.zig").StructuralCommand;
+const StructuralPrefix = @import("data_system.zig").StructuralPrefix;
 const StructuralCommitStats = @import("data_system.zig").StructuralCommitStats;
 const SimulationScope = @import("simulation_scope.zig").SimulationScope;
 const ActiveRegion = @import("simulation_scope.zig").ActiveRegion;
 const cognition_halo_chunks = @import("simulation_scope.zig").cognition_halo_chunks;
 const SimulationScopeSystem = @import("systems/simulation_scope.zig").SimulationScopeSystem;
 const IndexGeometry = @import("systems/spatial_index.zig").IndexGeometry;
+const SpatialIndexConfig = @import("systems/spatial_index.zig").SpatialIndexConfig;
+const cellGrid = @import("systems/spatial_index.zig").cellGrid;
 const SpatialIndexStats = @import("systems/spatial_index.zig").SpatialIndexStats;
 const SpatialIndexSystem = @import("systems/spatial_index.zig").SpatialIndexSystem;
 const CellCoord = @import("world/system.zig").CellCoord;
@@ -120,7 +124,7 @@ const PipelineResource = enum {
     ai_behavior,
     /// `WorldSystem` interest markers. Authored outside the step; `ai_decide` carries them.
     interest_markers,
-    ai_halo_indices,
+    ai_population_indices,
     ai_cognition_indices,
     spatial_index,
     navigation_intents,
@@ -200,19 +204,19 @@ fn stageContract(stage: StageId) StageContract {
         // writes later.
         .scope_advance_and_ai_gather => .{
             .reads = .empty,
-            .writes = resources(&.{.ai_halo_indices}),
+            .writes = resources(&.{.ai_population_indices}),
             .carried = resources(&.{.chunk_columns}),
         },
-        // Indexes the halo at the previous step's positions and levels, which this
+        // Indexes the AI population at the previous step's positions and levels, which this
         // step's movement and plane traversal write later.
         .spatial_index_build => .{
-            .reads = resources(&.{.ai_halo_indices}),
+            .reads = resources(&.{.ai_population_indices}),
             .writes = resources(&.{.spatial_index}),
             .carried = resources(&.{ .movement_positions, .world_level }),
         },
         // The think set in the index's cell-major order, so rows sharing a neighborhood
-        // are adjacent in every think-set stage.
-        .ai_cognition_order => .{ .reads = resources(&.{.spatial_index}), .writes = resources(&.{.ai_cognition_indices}) },
+        // are adjacent in every think-set stage. `orderThinkPhases` publishes the run bounds.
+        .ai_cognition_order => .{ .reads = resources(&.{.ai_population_indices}), .writes = resources(&.{.ai_cognition_indices}) },
         // Queries the spatial index for hostile candidates and writes sensed
         // state for this step's observers (think set); also emits acquisition/loss
         // transition events. Reads world_tiles for line-of-sight /
@@ -424,10 +428,11 @@ comptime {
 /// Capacities are reserved up front so the fixed-step hot path can stay warm.
 pub const SimulationPipelineConfig = struct {
     contact_capacity: usize = 0,
-    /// Initial population size for every population-sized capacity (scope, spatial
-    /// index, collision, steering, cognition gathers, plane scratch, event shares).
-    /// `init` raises it to the committed `DataSystem` rows; afterwards only
-    /// `SimulationPipeline.syncPopulationCapacity` grows it.
+    /// Initial size for the body-sized capacities (scope movement lists, collision,
+    /// structural commands). Not navigation intents, movement intents, path
+    /// requests, steering scratch, think-pack scratch, the neighbor index, or
+    /// cognition scratch. `init` raises it to the committed `DataSystem` rows;
+    /// afterwards only `SimulationPipeline.syncPopulationCapacity` grows it.
     movement_body_capacity: usize = 0,
     pathfinding: PathfindingCapacity = .{},
     /// Nav cell size for a world-less nav build. With `navigation_world`, nav cells are
@@ -498,8 +503,8 @@ pub const SimulationPipelineUpdateContext = struct {
     /// `cognitionRegionForWorldRect`. Never the render visibility window, which
     /// follows the interpolated render camera and so depends on frame pacing.
     /// Required: a missing view would silently disable scope gating and run every
-    /// entity at full cost. A world with no chunks yields no region, which keeps
-    /// the full-active fallback (no halo, no stagger, no tier demotion).
+    /// entity at full cost. A world with no chunks yields no region, which assigns
+    /// the lowest band.
     sim_view: Rect,
 };
 
@@ -559,12 +564,14 @@ pub const SimulationPipelineStats = struct {
 
     /// Kept only with `runtime_perf_log.enabled`: this step's plane-traversal scratch and
     /// plane-entry window growths past their reservations (the reservation short of the
-    /// live population; zero in steady state), and the batches of the stages the pipeline
-    /// runs itself: the scope passes, the world gate, the plane-entry gather, and the chunk
-    /// derive.
+    /// live population; zero in steady state), the ai-memory and think-set scratch growths,
+    /// and the batches of the stages the pipeline runs itself: the scope passes, the world
+    /// gate, the plane-entry gather, and the chunk derive.
     pub const Perf = if (runtime_perf_log.enabled) struct {
         dig_plane_scratch_grows: usize = 0,
         plane_entry_window_grows: usize = 0,
+        ai_memory_scratch_grows: usize = 0,
+        think_scratch_grows: usize = 0,
         scope_ai_gather: BatchStats = .{},
         scope_cognition: BatchStats = .{},
         scope_collision_gather: BatchStats = .{},
@@ -594,6 +601,7 @@ pub const SimulationPipelineStats = struct {
         perf.recordMetric(.scope_kinematic_entities, metric(scope_stats.kinematic_entities));
         perf.recordMetric(.scope_locomotion_entities, metric(scope_stats.locomotion_entities));
         perf.recordMetric(.scope_cognition_entities, metric(scope_stats.cognition_entities));
+        perf.recordMetric(.scope_lowest_entities, metric(scope_stats.lowest_entities));
         perf.recordMetric(.scope_movement_stage_entities, metric(scope_stats.movement_stage_entities));
         perf.recordMetric(.scope_collision_stage_entities, metric(scope_stats.collision_stage_entities));
         perf.recordMetric(.scope_collision_response_stage_entities, metric(scope_stats.collision_response_stage_entities));
@@ -633,6 +641,7 @@ pub const SimulationPipelineStats = struct {
             perf.recordBenchBatch(.ai_memory_order, ai_memory_stats.perf.order_batch);
             perf.recordBenchBatch(.ai_memory_visible, ai_memory_stats.perf.visible_batch);
             perf.recordBenchBatch(.ai_memory_decay, ai_memory_stats.perf.batch);
+            perf.recordBenchBatch(.affect_gather, affect_stats.perf.gather_batch);
             perf.recordBenchBatch(.affect, affect_stats.perf.batch);
         }
 
@@ -732,6 +741,7 @@ pub const SimulationPipelineStats = struct {
         perf.recordMetric(.collision_broadphase_simd_groups, metric(collision_stats.broadphase_simd_groups));
         if (comptime runtime_perf_log.enabled) {
             if (collision_stats.perf.pair_bound_exceeded) perf.recordMetric(.collision_pair_bound_exceeded, 1);
+            if (collision_stats.entry_bound_exceeded) perf.recordMetric(.collision_entry_bound_exceeded, 1);
             const fill_batch = collision_stats.perf.fill_batch;
             // An untimed batch with no workers is not a sample. The inline banded fill is timed.
             if (fill_batch.available_worker_threads != 0 or fill_batch.batch_duration_ns != 0) {
@@ -777,6 +787,8 @@ pub const SimulationPipelineStats = struct {
         if (comptime runtime_perf_log.enabled) {
             perf.recordMetric(.dig_plane_scratch_grown, metric(self.perf.dig_plane_scratch_grows));
             perf.recordMetric(.plane_entry_windows_grown, metric(self.perf.plane_entry_window_grows));
+            perf.recordMetric(.ai_memory_scratch_grows, metric(self.perf.ai_memory_scratch_grows));
+            perf.recordMetric(.think_scratch_grows, metric(self.perf.think_scratch_grows));
         }
     }
 };
@@ -823,12 +835,11 @@ pub const SimulationPipeline = struct {
     /// commit seam (`reserveStaticColliders`, `captureStaticColliderChanges`,
     /// `syncStaticColliders`); nav and steering read them.
     static_colliders: StaticColliderSystem,
-    /// Backbone scope system: recomputes chunks, gathers the unstaggered
-    /// cognition halo and the stagger-filtered think set, and drives auto tier
-    /// wake/sleep.
+    /// Backbone scope system: recomputes chunks, gathers the AI population and the due-group think set, and drives
+    /// auto tier wake/sleep. A null region assigns `lowest`; cadence still applies.
     scope: SimulationScopeSystem,
-    /// Shared per-step neighbor index, built once on workers from the unstaggered
-    /// cognition halo. Perception and AI separation/cohere query it read-only.
+    /// Shared per-step neighbor index, built once on workers from the AI
+    /// population. Perception and AI separation/cohere query it read-only.
     spatial_index: SpatialIndexSystem,
     /// AI perception substrate: queries the shared spatial index for
     /// hostile candidates within vision/FOV/line-of-sight and writes
@@ -854,9 +865,27 @@ pub const SimulationPipeline = struct {
     plane_entry: PlaneEntrySystem,
     destructible: DestructibleController,
     audio_controller: AudioController,
-    /// Tracked logical population capacity: every population-sized pipeline capacity is
-    /// reserved to it. Grown only by `syncPopulationCapacity` at the commit seam.
+    /// Tracked logical capacity for the body-sized pipeline capacities: scope
+    /// movement lists, collision, and structural commands. Not the neighbor index
+    /// or cognition scratch. Scope AI lists, steering scratch, the goal table, and
+    /// think-pack scratch are not among them. Grown only by `syncPopulationCapacity`.
     movement_body_capacity: usize,
+    /// AI-row capacity: `frame.navigation_intents`, the neighbor index, the
+    /// perception, AI, and affect scratch, and the think side of the AI-memory
+    /// scratch. The committed AI rows at init, then `grownPopulationCapacity` of
+    /// those rows at the population seam.
+    navigation_intent_capacity: usize,
+    /// Memory-row capacity for the memory side of the AI-memory scratch.
+    /// `rows.ai_memories` at init, then `grownPopulationCapacity` of those rows
+    /// at the seam. Not the body cap and not `pack_scratch_capacity`.
+    memory_scratch_capacity: usize,
+    /// Think-pack scratch: `packScratchRows` at init, then `grownPopulationCapacity`
+    /// of that max at the population seam. Not a body-sized capacity.
+    pack_scratch_capacity: usize,
+    /// `frame.intents` and `frame.path_requests` value capacity: the committed
+    /// steering rows at init, then `grownPopulationCapacity` of those rows at the
+    /// population seam.
+    steering_stream_capacity: usize,
     /// Once-only flag for the first population-seam growth log.
     population_growth_logged: bool = false,
     /// Once-only flag for the first stored-trigger contact bound growth log.
@@ -919,11 +948,11 @@ pub const SimulationPipeline = struct {
         errdefer ai.deinit();
         var steering = SteeringSystem.init(allocator);
         errdefer steering.deinit();
-        try steering.reserve(population);
+        try steering.reserveRows(rows.steering_agents, rows.ai_agents);
         var pathfinding = PathfindingSystem.init(allocator);
         errdefer pathfinding.deinit();
         try pathfinding.reserve(config.pathfinding);
-        try pathfinding.reserveGoals(population);
+        try pathfinding.reserveGoals(rows.ai_agents);
         // The elastic pools cover the committed steering agents now, so the first update has
         // nothing to grow. A failure here or later frees them with the system.
         try growPathfindingForAgents(&pathfinding, rows.steering_agents);
@@ -970,16 +999,20 @@ pub const SimulationPipeline = struct {
         var scope = SimulationScopeSystem.init(allocator);
         errdefer scope.deinit();
         try scope.reserve(population);
+        try scope.reserveAiRows(rows.ai_agents);
+        try scope.reservePackRows(rows.packScratchRows());
+        try scope.reserveThinkOrder(data.slots.items.len, population);
+        try scope.reserveDestRuns(data.movement_bodies.runs.items.len, population);
         var spatial_index = SpatialIndexSystem.init(allocator);
         errdefer spatial_index.deinit();
-        try spatial_index.reserve(population);
-        // Reserved below to `movement_body_capacity` (`reserve`), alongside `AiSystem`.
+        try spatial_index.reserve(rows.ai_agents);
+        // AI-row count, reserved below with `AiSystem`. Not `movement_body_capacity`.
         var perception = PerceptionSystem.init(allocator);
         errdefer perception.deinit();
-        // Reserved below to `movement_body_capacity` (`reserve`), alongside `AiSystem`.
+        // Think side is the AI-row count; the memory side is `rows.ai_memories`.
         var ai_memory = AiMemorySystem.init(allocator);
         errdefer ai_memory.deinit();
-        // Reserved below to `movement_body_capacity` (`reserve`), alongside `AiSystem`.
+        // AI-row count, reserved below with `AiSystem`. Not `movement_body_capacity`.
         var affect = AffectSystem.init(allocator);
         errdefer affect.deinit();
         var dig = DigController.init(config.dig);
@@ -991,10 +1024,10 @@ pub const SimulationPipeline = struct {
         var plane_entry = PlaneEntrySystem.init(allocator);
         errdefer plane_entry.deinit();
         try plane_entry.reserve(population);
-        try ai.reserve(population);
-        try perception.reserve(population);
-        try ai_memory.reserve(population);
-        try affect.reserve(population);
+        try ai.reserve(rows.ai_agents);
+        try perception.reserve(rows.ai_agents);
+        try ai_memory.reserve(rows.ai_agents, rows.ai_memories);
+        try affect.reserve(rows.ai_agents);
 
         return .{
             .movement = MovementSystem.init(),
@@ -1014,6 +1047,10 @@ pub const SimulationPipeline = struct {
             .destructible = DestructibleController.init(),
             .audio_controller = AudioController.init(),
             .movement_body_capacity = population,
+            .navigation_intent_capacity = rows.ai_agents,
+            .memory_scratch_capacity = rows.ai_memories,
+            .pack_scratch_capacity = rows.packScratchRows(),
+            .steering_stream_capacity = rows.steering_agents,
             .perception_max_events_per_step = perception_events_per_observer_max * rows.ai_perceptions,
             .affect_max_events_per_step = affect_events_per_row_max * rows.ai_affects,
             .structural_headroom = config.structural_headroom,
@@ -1026,32 +1063,37 @@ pub const SimulationPipeline = struct {
         };
     }
 
-    /// Reserves `frame` for the tracked capacities: every population-sized stream the
-    /// pipeline's stages write (navigation and movement intents, structural commands,
-    /// path requests), each to the most ranges its writers dispatch at
-    /// `movement_body_capacity`, then `reserve` at that population (the event limit, the
-    /// cognition scratch, and the contact streams over the stored trigger pairs).
-    /// Grow-only. The production entry: state init calls it once after `init`, and the
-    /// population seam after each growth.
+    /// Reserves `frame` for the tracked capacities. `navigation_intents` follow
+    /// `navigation_intent_capacity`, `intents` and path requests follow
+    /// `steering_stream_capacity`, and structural commands follow
+    /// `movement_body_capacity`, each to the most ranges its writers dispatch at
+    /// that capacity. Then `reserve`: the AI, perception, and affect scratch and
+    /// the AI-memory think side follow `navigation_intent_capacity`, and the memory
+    /// side follows `memory_scratch_capacity`. Contacts and events stay on the body
+    /// cap and the event shares. Grow-only. State init calls it once after `init`.
+    /// The population seam calls it when bodies or an event share grew; a stream-only
+    /// growth does not.
     pub fn reserveFrame(self: *SimulationPipeline, frame: *SimulationFrame) !void {
         const body = self.movement_body_capacity;
-        try frame.navigation_intents.reserve(self.navigationIntentRangeCount(), body);
-        try frame.intents.reserve(self.steeringStreamRangeCount(), body);
+        try frame.navigation_intents.reserve(self.navigationIntentRangeCount(), self.navigation_intent_capacity);
+        try frame.intents.reserve(self.steeringStreamRangeCount(), self.steering_stream_capacity);
         try frame.structural_commands.reserve(self.structuralCommandRangeCount(), body + self.structuralCommandHeadroom());
-        try frame.reservePathRequests(self.steeringStreamRangeCount(), body);
-        try self.reserve(frame, body);
+        try frame.reservePathRequests(self.steeringStreamRangeCount(), self.steering_stream_capacity);
+        try self.reserve(frame, self.navigation_intent_capacity);
     }
 
     /// Tops up frame events to the sum of producer budgets (`eventCapacitySum`),
-    /// reserves cognition gather scratch for `pop`, and reserves the contact-dependent
-    /// streams to the collision pair bound over the tracked `movement_body_capacity` plus
-    /// the stored trigger contacts, first growing that trigger bound to the stored pairs
+    /// reserves AI, perception, and affect scratch for `pop` AI rows and the
+    /// AI-memory scratch for `pop` think rows and `memory_scratch_capacity` memory
+    /// rows, and reserves the contact-dependent streams to the collision pair bound
+    /// over the tracked `movement_body_capacity` plus the stored trigger contacts,
+    /// first growing that trigger bound to the stored pairs
     /// (`topUpTriggerContactBound`, then `reserveContactStreams`). Does not lower an
-    /// existing higher event limit. `reserveFrame` runs it at the tracked population.
+    /// existing higher event limit. `reserveFrame` passes `navigation_intent_capacity`.
     fn reserve(self: *SimulationPipeline, frame: *SimulationFrame, pop: usize) !void {
         try self.ai.reserve(pop);
         try self.perception.reserve(pop);
-        try self.ai_memory.reserve(pop);
+        try self.ai_memory.reserve(pop, self.memory_scratch_capacity);
         try self.affect.reserve(pop);
         try self.topUpTriggerContactBound(frame);
         try self.reserveContactStreams(frame);
@@ -1120,16 +1162,16 @@ pub const SimulationPipeline = struct {
     }
 
     /// The most ranges steering's avoidance pass appends to `frame.intents` and to
-    /// `frame.path_requests` in one step at the tracked population (one of each per pass
-    /// range): the range count to reserve both streams to.
+    /// `frame.path_requests` in one step at `steering_stream_capacity` (one of each per
+    /// pass range): the range count to reserve both streams to.
     fn steeringStreamRangeCount(self: *const SimulationPipeline) usize {
-        return maxRangeCount(self.movement_body_capacity, steering_range_alignment_items);
+        return maxRangeCount(self.steering_stream_capacity, steering_range_alignment_items);
     }
 
-    // The most ranges `ai_decide` appends to `frame.navigation_intents` in one step at the
-    // tracked population.
+    // The most ranges `ai_decide` appends to `frame.navigation_intents` in one step at
+    // `navigation_intent_capacity`.
     fn navigationIntentRangeCount(self: *const SimulationPipeline) usize {
-        return maxRangeCount(self.movement_body_capacity, ai_intent_range_alignment_items);
+        return maxRangeCount(self.navigation_intent_capacity, ai_intent_range_alignment_items);
     }
 
     // The most ranges one step appends to `frame.structural_commands` at the tracked
@@ -1177,30 +1219,41 @@ pub const SimulationPipeline = struct {
         };
     }
 
-    /// Population growth seam, on main after the structural commit: O(1) unless the
-    /// population grew, then re-reserves every population-sized capacity. The only growth
-    /// point; grow-only, sized from committed row counts, so capacity never changes
-    /// behavior. After an error the tracked values are restored and the next seam retries.
+    /// Population growth seam, on main after the structural commit. The fast path is
+    /// O(1) when tracked capacities and the slot/run think scratch already cover the
+    /// committed counts; otherwise it grows. The only growth point; grow-only,
+    /// sized from committed row counts, so capacity never changes behavior. After an
+    /// error the tracked values are restored and the next seam retries.
     pub fn syncPopulationCapacity(
         self: *SimulationPipeline,
         frame: *SimulationFrame,
-        data: *const DataSystem,
+        data: *DataSystem,
     ) !PopulationSyncStats {
         const rows = data.populationRowCounts();
         const population = rows.population();
+        // Slot-indexed think scratch follows live slots, which can grow inside the
+        // tracked body cap. Top it up even when no counted capacity is short.
+        try data.reserveThinkKeySlots(data.slots.items.len);
+        try self.scope.reserveThinkOrder(data.slots.items.len, @max(population, self.movement_body_capacity));
+        try self.scope.reserveDestRuns(data.movement_bodies.runs.items.len, @max(population, self.movement_body_capacity));
         if (population <= self.movement_body_capacity and
+            rows.ai_agents <= self.navigation_intent_capacity and
+            rows.steering_agents <= self.steering_stream_capacity and
             rows.ai_perceptions * perception_events_per_observer_max <= self.perception_max_events_per_step and
             rows.ai_affects * affect_events_per_row_max <= self.affect_max_events_per_step and
+            rows.packScratchRows() <= self.pack_scratch_capacity and
+            rows.ai_memories <= self.memory_scratch_capacity and
             self.pathfinding.coversAgentCount(rows.steering_agents))
         {
             return .{};
         }
-        return self.growPopulationCapacity(frame, rows);
+        return self.growPopulationCapacity(frame, data, rows);
     }
 
     fn growPopulationCapacity(
         self: *SimulationPipeline,
         frame: *SimulationFrame,
+        data: *DataSystem,
         rows: PopulationRowCounts,
     ) !PopulationSyncStats {
         @branchHint(.cold);
@@ -1208,6 +1261,10 @@ pub const SimulationPipeline = struct {
         const population = rows.population();
         const old_body = self.movement_body_capacity;
         const body = if (population > old_body) grownPopulationCapacity(population) else old_body;
+        const old_navigation = self.navigation_intent_capacity;
+        const navigation = if (rows.ai_agents > old_navigation) grownPopulationCapacity(rows.ai_agents) else old_navigation;
+        const old_steering = self.steering_stream_capacity;
+        const steering = if (rows.steering_agents > old_steering) grownPopulationCapacity(rows.steering_agents) else old_steering;
         const old_perception_share = self.perception_max_events_per_step;
         const old_affect_share = self.affect_max_events_per_step;
         const perception_share = if (rows.ai_perceptions * perception_events_per_observer_max > old_perception_share)
@@ -1218,44 +1275,81 @@ pub const SimulationPipeline = struct {
             affect_events_per_row_max * grownPopulationCapacity(rows.ai_affects)
         else
             old_affect_share;
+        const old_pack = self.pack_scratch_capacity;
+        const pack_count = rows.packScratchRows();
+        const pack = if (pack_count > old_pack) grownPopulationCapacity(pack_count) else old_pack;
+        const old_memory = self.memory_scratch_capacity;
+        const memory = if (rows.ai_memories > old_memory) grownPopulationCapacity(rows.ai_memories) else old_memory;
         // `collision.reserve` raises its declared pair bound; a later failure (the contact
         // streams in `reserve`) must not leave it declaring streams that were never sized.
         const old_pair_bound = self.collision.reserved_pair_bound;
         errdefer {
             self.collision.reserved_pair_bound = old_pair_bound;
             self.movement_body_capacity = old_body;
+            self.navigation_intent_capacity = old_navigation;
+            self.steering_stream_capacity = old_steering;
             self.perception_max_events_per_step = old_perception_share;
             self.affect_max_events_per_step = old_affect_share;
+            self.pack_scratch_capacity = old_pack;
+            self.memory_scratch_capacity = old_memory;
         }
 
         const body_grew = body != old_body;
         if (body_grew) {
+            try data.reserveThinkMotion(body);
             try self.scope.reserve(body);
             try self.plane_entry.reserve(body);
-            try self.spatial_index.reserve(body);
             try self.collision.reserve(body);
             try self.dig.ensurePlaneScratchReserve(body + 1);
             try self.pathfinding.reserveTerrainNavRecord(maxEventsPerStep(.plane_traversal, .{ .movement_body_capacity = body }));
-            try self.steering.reserve(body);
-            try self.pathfinding.reserveGoals(body);
         }
+        if (navigation != old_navigation) {
+            try self.scope.reserveAiRows(navigation);
+            try self.pathfinding.reserveGoals(navigation);
+            try self.spatial_index.reserve(navigation);
+            try self.ai.reserve(navigation);
+            try self.perception.reserve(navigation);
+            try self.affect.reserve(navigation);
+        }
+        if (steering != old_steering or navigation != old_navigation) {
+            try self.steering.reserveRows(steering, navigation);
+        }
+        if (pack != old_pack) try self.scope.reservePackRows(pack);
+        if (navigation != old_navigation or memory != old_memory) try self.ai_memory.reserve(navigation, memory);
+        try data.reserveThinkKeySlots(data.slots.items.len);
+        try self.scope.reserveThinkOrder(data.slots.items.len, body);
+        try self.scope.reserveDestRuns(data.movement_bodies.runs.items.len, body);
 
         self.movement_body_capacity = body;
+        self.navigation_intent_capacity = navigation;
+        self.memory_scratch_capacity = memory;
+        self.steering_stream_capacity = steering;
+        self.pack_scratch_capacity = pack;
         const shares_grew = perception_share != old_perception_share or affect_share != old_affect_share;
         self.perception_max_events_per_step = perception_share;
         self.affect_max_events_per_step = affect_share;
 
+        const streams_grew = navigation != old_navigation or steering != old_steering;
         if (body_grew or shares_grew) {
-            // The streams at `body`, the raised event limit, the cognition reserves, and the
-            // contact streams + response reserves to the grown pair bound.
+            // Frame streams, the event limit, the cognition reserves, and the contact
+            // streams at the tracked capacities.
             try self.reserveFrame(frame);
+        } else if (streams_grew) {
+            // Cognition scratch is not one slot per body-cap range. `reserveFrame`
+            // re-ensures it at `navigation_intent_capacity` and `memory_scratch_capacity`
+            // when the body cap or an event share grows. The navigation and memory
+            // branches size it when only those grow.
+            try frame.navigation_intents.reserve(self.navigationIntentRangeCount(), self.navigation_intent_capacity);
+            try frame.intents.reserve(self.steeringStreamRangeCount(), self.steering_stream_capacity);
+            try frame.reservePathRequests(self.steeringStreamRangeCount(), self.steering_stream_capacity);
         }
 
         try growPathfindingForAgents(&self.pathfinding, rows.steering_agents);
 
-        if (body_grew or shares_grew) {
+        const pack_grew = pack != old_pack;
+        if (body_grew or shares_grew or streams_grew or pack_grew or memory != old_memory) {
             stats.grew = true;
-            if (!self.population_growth_logged) {
+            if ((body_grew or shares_grew) and !self.population_growth_logged) {
                 self.population_growth_logged = true;
                 if (comptime logging.enabled(.info)) logging.game.info(
                     "population seam grew pipeline capacity to {d} bodies",
@@ -1300,12 +1394,11 @@ pub const SimulationPipeline = struct {
     }
 
     /// The commit seam's collider reserve, before the structural commit: sizes the static
-    /// colliders' dirty list to every entity index this step's commands can produce, so the
+    /// colliders' dirty list to every entity index the applied commands can produce, so the
     /// capture after the commit allocates nothing, and nav's static marks to every change
-    /// the next collider sync can record (the pending changes plus one per command). An
-    /// error commits nothing.
-    fn reserveStaticColliders(self: *SimulationPipeline, frame: *const SimulationFrame, data: *const DataSystem) !void {
-        const command_count = frame.structural_commands.mergedItems().len;
+    /// the next collider sync can record (the pending changes plus one per applied command).
+    /// The deferred tail is not this step's collider or nav-mark bound. An error commits nothing.
+    fn reserveStaticColliders(self: *SimulationPipeline, data: *const DataSystem, command_count: usize) !void {
         try self.static_colliders.reserveForCommit(data, command_count);
         try self.pathfinding.reserveStaticColliderMarks(self.static_colliders.pendingChangeCount() + command_count);
     }
@@ -1341,8 +1434,9 @@ pub const SimulationPipeline = struct {
         try self.topUpTriggerContactBound(frame);
     }
 
-    /// The structural-commit seam, in order: the static-collider and static nav-mark
-    /// reserve, the budgeted commit, the collider capture of the step's static changes, the
+    /// The structural-commit seam, in order: the share's prefix, the static-collider and
+    /// static nav-mark reserve for that prefix, the commit (the fresh suffix stays for
+    /// the next step), the collider capture of the step's static changes, the
     /// population growth seam, the collider sync with its nav record and the stored-trigger
     /// contact bound growth (run even when the growth seam failed, so the step's static
     /// changes land and reach nav), then the post-commit nav reaction. The nav apply runs only
@@ -1361,17 +1455,21 @@ pub const SimulationPipeline = struct {
         thread_system: *ThreadSystem,
     ) !CommitSeamResult {
         if (comptime runtime_perf_log.enabled) self.perf = .{};
-        // The post-commit nav reaction appends at most one nav_region_invalidated event,
-        // driven by structural commands applied this frame, marks a terrain writer recorded
-        // (a dig's world_tile_changed), or nav work the world left pending (a level, link, or
-        // content revision). Reserve the slot for every source so the append never trips a
-        // tight capacity_limit.
-        const extra_event_count: usize = if (self.navReactionMayEmit(data, frame, world)) maxEventsPerStep(.nav_reaction, .{}) else 0;
-        try self.reserveStaticColliders(frame, data);
-        const structural = try frame.applyStructuralCommandsBudgeted(data, self.structuralCommitBudget(extra_event_count));
+        // The post-commit nav reaction appends at most one nav_region_invalidated event.
+        // The slot covers the applied prefix, marks a terrain writer recorded, or nav work
+        // the world left pending. A command that did not commit does not invalidate this step.
+        const share = maxEventsPerStep(.structural_commit, self.eventBudgets());
+        const prefix = try frame.beginStructuralCommit(data, share);
+        const structural = structural: {
+            errdefer frame.structural_plan_scratch.clearRetainingCapacity();
+            const extra_event_count: usize = if (self.appliedPrefixMayEmitNav(data, frame, world, prefix)) maxEventsPerStep(.nav_reaction, .{}) else 0;
+            try self.reserveStaticColliders(data, prefix.plan.command_count);
+            break :structural try frame.completeStructuralCommit(data, prefix, self.structuralCommitBudget(extra_event_count));
+        };
         self.captureStaticColliderChanges(frame);
         // Population growth seam: the nav reaction and the next step see grown capacities.
-        // O(1) when the committed rows fit the tracked capacities.
+        // O(1) when tracked capacities and the slot/run think scratch already cover the
+        // committed counts.
         const population_sync = self.syncPopulationCapacity(frame, data);
         const collider_sync = self.syncStaticColliders(frame, data, thread_system);
         const nav_update = if (population_sync) |_|
@@ -1424,9 +1522,19 @@ pub const SimulationPipeline = struct {
     /// Whether the post-commit nav reaction may emit its event this step: a pending
     /// structural command may change nav, a failed collider sync left static changes for
     /// this step's sync, or nav has recorded marks, levels, links, or a content revision
-    /// still to apply. Used for the pre-commit event capacity preflight.
+    /// still to apply. Scans the fresh command stream. The commit seam uses
+    /// `appliedPrefixMayEmitNav` so a command that did not commit is not included.
     fn navReactionMayEmit(self: *const SimulationPipeline, data: *const DataSystem, frame: *const SimulationFrame, world: *const WorldSystem) bool {
         return self.static_colliders.hasPendingChanges() or self.pathfinding.navReactionMayEmit(data, frame, world);
+    }
+
+    fn appliedPrefixMayEmitNav(self: *const SimulationPipeline, data: *const DataSystem, frame: *const SimulationFrame, world: *const WorldSystem, prefix: StructuralPrefix) bool {
+        if (self.static_colliders.hasPendingChanges()) return true;
+        if (self.pathfinding.hasPendingNavUpdates(world)) return true;
+        const deferred = frame.deferredStructuralItems();
+        if (PathfindingSystem.commandsMayInvalidateNavigation(data, deferred[0..prefix.deferred_applied])) return true;
+        const fresh = frame.structural_commands.mergedItems();
+        return PathfindingSystem.commandsMayInvalidateNavigation(data, fresh[0..prefix.fresh_applied]);
     }
 
     /// Queues ambient audio (music + movement-gated jet loop) through the owned
@@ -1509,7 +1617,7 @@ pub const SimulationPipeline = struct {
         perf: SimulationPipelineStats.Perf = .{},
         cognition_region: ?ActiveRegion = null,
         stagger_step: u8 = 0,
-        ai_halo_indices: []const u32 = &[_]u32{},
+        ai_population_indices: []const u32 = &[_]u32{},
         ai_cognition_indices: []const u32 = &[_]u32{},
         collision_scope_indices: ?[]const u32 = null,
         spatial_index: SpatialIndexStats = .{},
@@ -1572,14 +1680,16 @@ pub const SimulationPipeline = struct {
         }
     };
 
-    /// Runs `stage_order` and returns stage stats. Scope selection uses the
-    /// fixed-step `sim_view` cognition halo (index/candidates) plus stagger (think
-    /// set); chunk
-    /// columns are derived in their own late stage after positions settle.
+    /// Runs `stage_order` and returns stage stats. Scope selection gathers the
+    /// AI population and the due-group think set from the fixed-step `sim_view`.
+    /// A null region assigns `lowest` and cadence still applies. Chunk columns
+    /// are derived in their own late stage after positions settle.
     /// Action intents are already on the frame from `captureActionIntent`.
     pub fn update(self: *SimulationPipeline, context: SimulationPipelineUpdateContext) !SimulationPipelineStats {
+        const think_grows_before = if (comptime runtime_perf_log.enabled) self.scope.think_scratch_grows else 0;
         var step = StepState.init(self, context);
         inline for (stage_order) |id| try self.runStage(id, &step);
+        if (comptime runtime_perf_log.enabled) step.perf.think_scratch_grows = @intCast(self.scope.think_scratch_grows - think_grows_before);
         return step.finish(self);
     }
 
@@ -1597,13 +1707,13 @@ pub const SimulationPipeline = struct {
             .steering_update => try self.stageSteeringUpdate(step),
             .pathfinding_update => try self.stagePathfindingUpdate(step),
             .apply_ai_movement_intents => self.stageApplyAiMovementIntents(step),
-            .movement_integrate => self.stageMovementIntegrate(step),
+            .movement_integrate => try self.stageMovementIntegrate(step),
             .collision_scope_gather => try self.stageCollisionScopeGather(step),
             .collision_detect => try self.stageCollisionDetect(step),
             .collision_respond => try self.stageCollisionRespond(step),
             .bounds_and_tile_gate => try self.stageBoundsAndTileGate(step),
             .plane_traversal => try self.stagePlaneTraversal(step),
-            .chunk_derive => self.stageChunkDerive(step),
+            .chunk_derive => try self.stageChunkDerive(step),
             .action_react => try self.stageActionReact(step),
             .tier_policy => try self.stageTierPolicy(step),
         }
@@ -1611,6 +1721,7 @@ pub const SimulationPipeline = struct {
 
     fn stageDigWorldEdit(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
+        const dig_world_edit_timer = BenchStageTimer.start(context.perf);
         // The dig is planned and its world growth (tile storage, a ramp's exit
         // clear and link) reserved once, before the promote, so an OOM fails the
         // stage with the deferred impacts still queued; the promote writes no world
@@ -1620,6 +1731,7 @@ pub const SimulationPipeline = struct {
         step.stimuli_promoted = try self.sensory.promote(context.frame, &step.stimuli_live_dropped);
         if (dig_edit) |edit| try self.commitDigWorldEdit(context.world, edit, context.frame);
         try self.sensory.appendFootstep(context.frame, context.data, context.player.*, &step.stimuli_live_dropped);
+        dig_world_edit_timer.stop(context.perf, .pipeline_dig_world_edit);
     }
 
     /// Plans `intent`'s dig and reserves its world growth and its nav record, so an OOM
@@ -1643,11 +1755,11 @@ pub const SimulationPipeline = struct {
         try written;
     }
 
-    /// Advance the stagger clock, derive the cognition halo from the fixed-step
-    /// `sim_view` (never the render window), and gather this step's unstaggered halo
-    /// (spatial index + perception candidates); `ai_cognition_order` selects the think set
-    /// from its index. Chunk columns are derived later in `chunk_derive`. The AI gather
-    /// reads the chunk written last step. Movement/collision gate on tier only, so they
+    /// Advance the stagger clock, derive the fixed-step `sim_view` region (never
+    /// the render window), and gather the AI population. A null region assigns
+    /// `lowest`. `ai_cognition_order` selects the due-group think set; cadence
+    /// still applies. Chunk columns are derived later in `chunk_derive`. The AI gather
+    /// reads the chunk written last step. Movement and collision gate on tier only, so they
     /// keep running off-screen.
     fn stageScopeAdvanceAndAiGather(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
@@ -1655,13 +1767,22 @@ pub const SimulationPipeline = struct {
         self.scope.advanceStep();
         step.cognition_region = context.world.cognitionRegionForWorldRect(context.sim_view, sim_view_overscan_chunks, cognition_halo_chunks);
         step.stagger_step = self.scope.staggerStep();
+        const geometry = IndexGeometry.ofWorld(context.world);
+        const grid = cellGrid(geometry, (SpatialIndexConfig{}).cell_size);
+        const per_chunk: u32 = if (geometry.chunks_x == 0) 1 else @max(grid.cells_x / geometry.chunks_x, 1);
+        try self.scope.orderThinkPhases(context.data, step.cognition_region, .{
+            .cell_size = grid.cell_size,
+            .cells_x = grid.cells_x,
+            .cells_y = grid.cells_y,
+            .cells_per_chunk = per_chunk,
+        }, context.thread_system, .{});
         const gathered = try self.scope.gatherAiPopulations(context.data, step.cognition_region, context.thread_system, .{});
-        step.ai_halo_indices = gathered.halo;
+        step.ai_population_indices = gathered.population;
         if (comptime runtime_perf_log.enabled) step.perf.scope_ai_gather = gathered.perf.batch;
         scope_gather_timer.stop(context.perf, .pipeline_scope_gather);
     }
 
-    /// Shared neighbor index: built once from the unstaggered halo, at the
+    /// Shared neighbor index: built once from every AI row, at the
     /// previous positions perception and AI read, over the world's chunk grid.
     fn stageSpatialIndexBuild(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
@@ -1669,7 +1790,7 @@ pub const SimulationPipeline = struct {
         var spatial_index_timer = StageTimer.start();
         step.spatial_index = try self.spatial_index.build(
             data,
-            .{ .entities = data.aiAgentSliceConst().entities, .rows = step.ai_halo_indices },
+            .{ .entities = data.aiAgentSliceConst().entities, .rows = step.ai_population_indices },
             IndexGeometry.ofWorld(context.world),
             context.thread_system,
             .{},
@@ -1677,15 +1798,12 @@ pub const SimulationPipeline = struct {
         spatial_index_timer.stop(context.perf, .pipeline_spatial_index);
     }
 
-    /// The think set: the indexed halo rows on this step's stagger phase (every row with no
-    /// cognition region), in the index's cell-major order.
+    /// The think set: due bands by cadence, in cell order, packed to a prefix.
     fn stageAiCognitionOrder(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
         const cognition_order_timer = BenchStageTimer.start(context.perf);
-        const index = self.spatial_index.view();
-        const result = try self.scope.compactCognition(&index, step.stagger_step, step.cognition_region != null, context.thread_system, .{});
-        step.ai_cognition_indices = result.cognition;
-        if (comptime runtime_perf_log.enabled) step.perf.scope_cognition = result.perf.batch;
+        step.ai_cognition_indices = self.scope.mergeThinkSet(context.data, self.scope.currentStep());
+        try self.scope.packThinkSpan(context.data, context.thread_system, .{});
         cognition_order_timer.stop(context.perf, .pipeline_cognition_order);
     }
 
@@ -1733,9 +1851,11 @@ pub const SimulationPipeline = struct {
     fn stageAiMemoryUpdate(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
         var ai_memory_timer = StageTimer.start();
+        const scratch_grows_before = if (comptime runtime_perf_log.enabled) self.ai_memory.perf.scratch_grows else 0;
         step.ai_memory = try self.ai_memory.update(context.data.aiAgentSliceConst(), context.data, context.frame, context.thread_system, .{
             .scope_dense_indices = step.ai_cognition_indices,
         });
+        if (comptime runtime_perf_log.enabled) step.perf.ai_memory_scratch_grows = @intCast(self.ai_memory.perf.scratch_grows - scratch_grows_before);
         ai_memory_timer.stop(context.perf, .pipeline_ai_memory);
     }
 
@@ -1827,25 +1947,22 @@ pub const SimulationPipeline = struct {
         apply_intents_timer.stop(step.context.perf, .pipeline_apply_intents);
     }
 
-    /// Movement integrates the full contiguous range. Non-moving rows carry zero
-    /// velocity, so they integrate as no-ops. Chunk maintenance is `chunk_derive`,
+    /// Movement integrates the advancing prefix. Chunk maintenance is `chunk_derive`,
     /// after collision, the tile gate, and plane traversal have settled positions.
-    fn stageMovementIntegrate(self: *SimulationPipeline, step: *StepState) void {
+    fn stageMovementIntegrate(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
-        var movement_slice = context.data.movementBodySlice();
         var movement_timer = StageTimer.start();
-        step.movement = self.movement.update(&movement_slice, context.thread_system, context.delta_seconds, .{});
+        step.movement = try self.movement.update(context.data, context.thread_system, context.delta_seconds, .{});
         movement_timer.stop(context.perf, .pipeline_movement);
     }
 
-    /// Collision gates on tier only (no chunk filter): off-screen entities keep
-    /// colliding. Null indices mean full-active.
+    /// Collision reads the colliding prefix. Null means the prefix is the whole
+    /// dynamic list. Does not dispatch.
     fn stageCollisionScopeGather(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
         const collision_scope_timer = BenchStageTimer.start(context.perf);
         const gathered = try self.scope.gatherCollisionBoundsIndices(context.data, context.thread_system, .{});
         step.collision_scope_indices = gathered.indices;
-        if (comptime runtime_perf_log.enabled) step.perf.scope_collision_gather = gathered.perf.batch;
         collision_scope_timer.stop(context.perf, .pipeline_collision_scope);
     }
 
@@ -1898,13 +2015,13 @@ pub const SimulationPipeline = struct {
         plane_traversal_timer.stop(context.perf, .pipeline_plane_traversal);
     }
 
-    /// Recompute each body's chunk from its settled position. Consumers are tier
-    /// policy and render prep. `action_react` may sit between this and tier policy;
-    /// neither rewrites chunk columns.
-    fn stageChunkDerive(self: *SimulationPipeline, step: *StepState) void {
+    /// Recompute the advancing prefix's chunks from settled positions. Settled
+    /// at-rest rows are not rewritten. Consumers are tier policy and render prep.
+    /// `action_react` may sit between this and tier policy; neither rewrites chunk columns.
+    fn stageChunkDerive(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
         var chunk_derive_timer = StageTimer.start();
-        const chunk_derive = self.scope.deriveChunks(context.data, context.thread_system, .{
+        const chunk_derive = try self.scope.deriveChunks(context.data, context.thread_system, .{
             .tile_size = context.world.tile_size,
             .chunk_size_tiles = context.world.chunk_size_tiles,
             .width = context.world.width,
@@ -1927,8 +2044,8 @@ pub const SimulationPipeline = struct {
         action_react_timer.stop(context.perf, .pipeline_action_react);
     }
 
-    /// Assign cognition/locomotion/kinematic/dormant by cube distance from the
-    /// fixed-step sim-view region. Commands are deferred. The anchor level is the
+    /// Assign bands by cube distance from the fixed-step sim-view region.
+    /// A null region assigns `lowest`. Commands are deferred. The anchor level is the
     /// player's, so off-level entities demote. Queues nothing when no tier changed.
     fn stageTierPolicy(self: *SimulationPipeline, step: *StepState) !void {
         const context = step.context;
@@ -1951,9 +2068,7 @@ pub const SimulationPipeline = struct {
         // Steering is transitively scoped via AI's intents; its real participation
         // is the count of movement intents it actually emitted this step.
         stats.steering_stage_entities = steering_stats.movement_intent_count;
-        // Movement integrates the full contiguous range every step (non-moving rows
-        // are zero-velocity no-ops), so its stage entity count is the full-active
-        // default set above — there is no movement scope filter to narrow it.
+        // The movement stage count is the advancing prefix set above.
         if (collision_scope_indices) |idx| stats.collision_stage_entities = idx.len;
         if (comptime runtime_perf_log.enabled) stats.perf = .{
             .stagger_skips = self.scope.perf.stagger_skips,
@@ -2078,7 +2193,7 @@ test "pipeline commits the dig stage's world edit before plane traversal reads i
     // Player stands at cell (5,3) facing right, so this step's dig punches a
     // hole at (6,3) -- the same cell an NPC crosses into this step.
     placePlayerFlush(&data, player, .{ 5, 3 });
-    data.facingPtr(player.entity).?.* = .right;
+    try data.setFacing(player.entity, .{ .direction = .right });
 
     try std.testing.expect(!world.denseFloorIsEmpty(0, 6, 3));
 
@@ -2089,6 +2204,7 @@ test "pipeline commits the dig stage's world edit before plane traversal reads i
         .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     });
+    try data.setCollisionBounds(npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
     try data.setAiAgent(npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
     try data.setWorldLevel(npc, 0);
     try data.setSimulationTier(npc, .locomotion);
@@ -2162,7 +2278,7 @@ test "pipeline update after reserve allocates nothing on frame streams with dig,
     var player = try Player.spawn(&data);
     player.current_level = 0;
     placePlayerFlush(&data, player, .{ 5, 3 });
-    data.facingPtr(player.entity).?.* = .right;
+    try data.setFacing(player.entity, .{ .direction = .right });
 
     const npc = try data.createEntity();
     try data.setMovementBody(npc, .{});
@@ -2171,6 +2287,7 @@ test "pipeline update after reserve allocates nothing on frame streams with dig,
         .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     });
+    try data.setCollisionBounds(npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
     try data.setAiAgent(npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
     try data.setWorldLevel(npc, 0);
     try data.setSimulationTier(npc, .locomotion);
@@ -2336,9 +2453,8 @@ test "pipeline resamples AI wander direction across fixed steps" {
     });
     defer pipeline.deinit();
 
-    // The world has no chunks, so the full-world `sim_view` yields no cognition
-    // region and the AI gather falls back to full-active with no stagger gating —
-    // the wanderer runs every step.
+    // No chunks, so the `sim_view` yields no region. A null region assigns
+    // `lowest` once tier commands commit. Cadence still applies.
     frame.beginStep();
     _ = try pipeline.update(.{
         .data = &data,
@@ -2938,7 +3054,10 @@ const PrimitiveVisual = @import("data_system.zig").PrimitiveVisual;
 const AiAgent = @import("data_system.zig").AiAgent;
 const MovementBody = @import("data_system.zig").MovementBody;
 const SimulationEvent = @import("simulation.zig").SimulationEvent;
+const SimulationIntent = @import("simulation.zig").SimulationIntent;
 const SimulationTier = @import("simulation_scope.zig").SimulationTier;
+const thinksThisStep = @import("simulation_scope.zig").thinksThisStep;
+const PathStatus = @import("systems/pathfinding.zig").PathStatus;
 const GridCell = @import("systems/pathfinding/types.zig").GridCell;
 const InterestMarkerId = @import("world/interest.zig").InterestMarkerId;
 
@@ -2990,7 +3109,7 @@ const scope_render_test_steps = 4;
 const ScopeRenderTraceStep = struct {
     cognition_region: ?ActiveRegion,
     ai_entity_count: usize,
-    halo_entity_count: usize,
+    population_entity_count: usize,
     tier_commands: [scope_render_test_agent_count + 1]?StructuralCommand,
 };
 
@@ -3088,7 +3207,7 @@ fn runScopeRenderWindowScenario(render_cadence: bool) !ScopeRenderTrace {
         out.* = .{
             .cognition_region = stats.scope.active_region,
             .ai_entity_count = pipeline.ai.rows.len,
-            .halo_entity_count = pipeline.scope.ai_halo_indices.items.len,
+            .population_entity_count = pipeline.scope.ai_population_indices.items.len,
             .tier_commands = @splat(null),
         };
         const commands = frame.structural_commands.mergedItems();
@@ -3114,12 +3233,362 @@ fn runScopeRenderWindowScenario(render_cadence: bool) !ScopeRenderTrace {
     for (trace.steps) |step| {
         try std.testing.expectEqual(@as(?ActiveRegion, expected_cognition), step.cognition_region);
         // Stagger gating: some halo agent is off this step's phase and does not think.
-        try std.testing.expect(step.ai_entity_count < step.halo_entity_count);
+        try std.testing.expect(step.ai_entity_count < step.population_entity_count);
         const promote = (step.tier_commands[0] orelse return error.TestExpectedTierCommand).set_simulation_tier;
         try std.testing.expectEqual(agents[2], promote.entity);
         try std.testing.expectEqual(SimulationTier.cognition, promote.tier);
     }
     return trace;
+}
+
+const every_band_agent_count = 4;
+const every_band_steps: u32 = 64;
+const every_band_sim_view = Rect{ .x = 0, .y = 0, .w = 32, .h = 32 };
+const every_band_bounds_width: f32 = 51 * 32;
+const every_band_bounds_height: f32 = 2 * 32;
+
+const EveryBandSpec = struct {
+    band: SimulationTier,
+    chunk_x: i32,
+};
+
+const every_band_specs = [every_band_agent_count]EveryBandSpec{
+    .{ .band = .cognition, .chunk_x = 0 },
+    .{ .band = .locomotion, .chunk_x = 25 },
+    .{ .band = .kinematic, .chunk_x = 41 },
+    .{ .band = .lowest, .chunk_x = 50 },
+};
+
+const EveryBandWorld = struct {
+    data: DataSystem = undefined,
+    world: WorldSystem = undefined,
+    player: Player = undefined,
+    frame: SimulationFrame = undefined,
+    threads: ThreadSystem = undefined,
+    pipeline: SimulationPipeline = undefined,
+    agents: [every_band_agent_count]EntityId = undefined,
+    data_ready: bool = false,
+    world_ready: bool = false,
+    frame_ready: bool = false,
+    threads_ready: bool = false,
+    pipeline_ready: bool = false,
+
+    fn init(self: *EveryBandWorld, max_worker_threads: usize) !void {
+        self.* = .{};
+        self.data = DataSystem.init(std.testing.allocator);
+        self.data_ready = true;
+        errdefer self.deinit();
+
+        self.player = try Player.spawn(&self.data);
+        self.player.current_level = 0;
+        placePlayerFlush(&self.data, self.player, .{ 0, 0 });
+
+        for (every_band_specs, 0..) |spec, i| {
+            const x = @as(f32, @floatFromInt(spec.chunk_x)) * 32 + 16;
+            const position = math.Vec2{ .x = x, .y = 16 };
+            const agent = try self.data.createEntity();
+            try self.data.setMovementBody(agent, .{
+                .position = position,
+                .previous_position = position,
+                .velocity = .{ .x = 20, .y = 0 },
+                .speed = 20,
+            });
+            try self.data.setAiAgent(agent, .{ .active_behavior = .pursue, .wander_amplitude = 0, .gain_pursue = 1.0 });
+            try self.data.setSteeringAgent(agent, .{
+                .agent_radius = 8,
+                .waypoint_tolerance = 4,
+                .avoidance_radius = 48,
+                .avoidance_weight = 1.5,
+                .max_neighbor_samples = 8,
+                .stuck_step_threshold = 3,
+                .replan_cooldown_steps = 4,
+                .unavailable_backoff_steps = 12,
+            });
+            try self.data.setWorldLevel(agent, 0);
+            try self.data.setSimulationMetadata(agent, .{
+                .tier = spec.band,
+                .chunk = .{ .x = spec.chunk_x, .y = 0 },
+                .stagger_phase = 0,
+            });
+            self.agents[i] = agent;
+        }
+
+        self.world = .{
+            .allocator = std.testing.allocator,
+            .width = 51,
+            .height = 2,
+            .tile_size = 32,
+            .chunk_size_tiles = 1,
+        };
+        self.world_ready = true;
+        _ = try self.world.addLevel(0);
+
+        self.frame = SimulationFrame.init(std.testing.allocator);
+        self.frame_ready = true;
+        self.threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = max_worker_threads });
+        self.threads_ready = true;
+        self.pipeline = try SimulationPipeline.init(std.testing.allocator, &self.data, every_band_bounds_width, every_band_bounds_height, .{
+            .contact_capacity = 8,
+            .movement_body_capacity = 8,
+            .navigation_world = &self.world,
+            .build_thread_system = &self.threads,
+            .pathfinding = .{
+                .max_group_fields = 1,
+                .worker_participant_count = self.threads.participantSlotCount(),
+            },
+        });
+        self.pipeline_ready = true;
+        try self.frame.reserveStreams(self.pipeline.eventCapacitySum(), 16, 16, 16, 16, 16 + 16);
+        try self.frame.reservePathRequests(1, 16);
+        try self.pipeline.reserve(&self.frame, 16);
+    }
+
+    fn deinit(self: *EveryBandWorld) void {
+        if (self.pipeline_ready) self.pipeline.deinit();
+        if (self.threads_ready) self.threads.deinit();
+        if (self.frame_ready) self.frame.deinit();
+        if (self.world_ready) self.world.deinit();
+        if (self.data_ready) self.data.deinit();
+        self.* = .{};
+    }
+};
+
+fn everyBandWorld(fixture: *EveryBandWorld, max_worker_threads: usize) !void {
+    try fixture.init(max_worker_threads);
+}
+
+fn rewriteEveryBandRenderWindow(world: *WorldSystem, step_index: usize) !void {
+    const rects = [_]Rect{
+        .{ .x = 50 * 32, .y = 0, .w = 32, .h = 32 },
+        .{ .x = 96, .y = 16, .w = 64, .h = 32 },
+        .{ .x = 800, .y = 0, .w = 32, .h = 64 },
+    };
+    try world.setVisibleChunksForWorldRect(rects[step_index % rects.len], sim_view_overscan_chunks, 0);
+}
+
+fn stepEveryBand(fixture: *EveryBandWorld, rewrite_render: bool, step_index: usize) !SimulationPipelineStats {
+    if (rewrite_render) try rewriteEveryBandRenderWindow(&fixture.world, step_index);
+    fixture.frame.beginStep();
+    const stats = try fixture.pipeline.update(.{
+        .data = &fixture.data,
+        .frame = &fixture.frame,
+        .world = &fixture.world,
+        .player = &fixture.player,
+        .thread_system = &fixture.threads,
+        .delta_seconds = 1.0 / 60.0,
+        .bounds_width = every_band_bounds_width,
+        .bounds_height = every_band_bounds_height,
+        .sim_view = every_band_sim_view,
+    });
+    _ = try fixture.pipeline.commitStructuralAndReact(&fixture.frame, &fixture.data, &fixture.world, &fixture.threads);
+    fixture.pipeline.syncPreviousPositions(&fixture.data);
+    return stats;
+}
+
+fn everyBandThinkSetContains(fixture: *const EveryBandWorld, entity: EntityId) bool {
+    const agents = fixture.data.aiAgentSliceConst();
+    for (fixture.pipeline.scope.ai_cognition_indices.items) |row| {
+        if (agents.entities[row].eql(entity)) return true;
+    }
+    return false;
+}
+
+fn everyBandItemsContain(items: anytype, entity: EntityId) bool {
+    for (items) |item| {
+        if (item.entity.eql(entity)) return true;
+    }
+    return false;
+}
+
+fn everyBandMovementIntentContains(items: []const SimulationIntent, entity: EntityId) bool {
+    for (items) |item| {
+        if (item.movement.entity.eql(entity)) return true;
+    }
+    return false;
+}
+
+fn everyBandNavigationIntent(items: []const NavigationIntent, entity: EntityId) ?NavigationIntent {
+    for (items) |item| {
+        if (item.entity.eql(entity)) return item;
+    }
+    return null;
+}
+
+fn everyBandPathServed(status: PathStatus) bool {
+    return status == .pending or status == .partial or status == .available;
+}
+
+fn everyBandOnAdvancing(data: *const DataSystem, entity: EntityId) bool {
+    const row = data.movementBodyDenseIndex(entity) orelse return false;
+    return row < data.movement_bodies.advancing;
+}
+
+fn recordEveryBandDuePaths(
+    fixture: *const EveryBandWorld,
+    served: *[every_band_agent_count]bool,
+    goals: *[every_band_agent_count]math.Vec2,
+    statuses: *[every_band_agent_count]PathStatus,
+    has_goal: *[every_band_agent_count]bool,
+) void {
+    const nav_intents = fixture.frame.navigation_intents.mergedItems();
+    const movement_intents = fixture.frame.intents.mergedItems();
+    const step = fixture.pipeline.scope.currentStep();
+    for (fixture.agents, every_band_specs, 0..) |agent, spec, i| {
+        if (!thinksThisStep(spec.band, false, 0, step)) continue;
+        const intent = everyBandNavigationIntent(nav_intents, agent) orelse continue;
+        if (everyBandMovementIntentContains(movement_intents, agent)) served[i] = true;
+        goals[i] = intent.goal;
+        has_goal[i] = true;
+        const body = fixture.data.movementBodyConst(agent).?;
+        statuses[i] = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, intent.goal, .default, null).status;
+    }
+}
+
+const EveryBandSnapshot = struct {
+    positions: [every_band_agent_count]math.Vec2,
+    previous_positions: [every_band_agent_count]math.Vec2,
+    velocities: [every_band_agent_count]math.Vec2,
+    tiers: [every_band_agent_count]SimulationTier,
+    stagger_phases: [every_band_agent_count]u8,
+    always_active: [every_band_agent_count]bool,
+    agents: [every_band_agent_count]AiAgent,
+    index_count: usize,
+    path_statuses: [every_band_agent_count]PathStatus,
+    served: [every_band_agent_count]bool,
+};
+
+fn snapshotEveryBand(
+    fixture: *const EveryBandWorld,
+    path_statuses: [every_band_agent_count]PathStatus,
+    served: [every_band_agent_count]bool,
+) EveryBandSnapshot {
+    var snapshot: EveryBandSnapshot = .{
+        .positions = undefined,
+        .previous_positions = undefined,
+        .velocities = undefined,
+        .tiers = undefined,
+        .stagger_phases = undefined,
+        .always_active = undefined,
+        .agents = undefined,
+        .index_count = fixture.pipeline.spatial_index.view().entryCount(),
+        .path_statuses = path_statuses,
+        .served = served,
+    };
+    for (fixture.agents, 0..) |agent, i| {
+        const body = fixture.data.movementBodyConst(agent).?;
+        const metadata = data_test_support.simulationMetadata(&fixture.data, agent).?;
+        snapshot.positions[i] = body.position;
+        snapshot.previous_positions[i] = body.previous_position;
+        snapshot.velocities[i] = body.velocity;
+        snapshot.tiers[i] = metadata.tier;
+        snapshot.stagger_phases[i] = metadata.stagger_phase;
+        snapshot.always_active[i] = metadata.always_active;
+        snapshot.agents[i] = data_test_support.aiAgent(&fixture.data, agent).?;
+    }
+    return snapshot;
+}
+
+fn runEveryBandIdentity(max_worker_threads: usize, rewrite_render: bool) !EveryBandSnapshot {
+    var fixture: EveryBandWorld = .{};
+    try everyBandWorld(&fixture, max_worker_threads);
+    defer fixture.deinit();
+    var served: [every_band_agent_count]bool = @splat(false);
+    var goals: [every_band_agent_count]math.Vec2 = @splat(.{});
+    var statuses: [every_band_agent_count]PathStatus = @splat(.missing);
+    var has_goal: [every_band_agent_count]bool = @splat(false);
+    var step_index: usize = 0;
+    while (step_index < every_band_steps) : (step_index += 1) {
+        _ = try stepEveryBand(&fixture, rewrite_render, step_index);
+        recordEveryBandDuePaths(&fixture, &served, &goals, &statuses, &has_goal);
+    }
+    if (rewrite_render) {
+        const render_region = fixture.world.visibleChunkRegion() orelse return error.TestExpectedRenderWindow;
+        try std.testing.expect(!std.meta.eql(render_region, fixture.world.chunkRegionForWorldRect(every_band_sim_view, sim_view_overscan_chunks).?));
+    } else {
+        try std.testing.expect(fixture.world.visibleChunkRegion() == null);
+    }
+    for (fixture.agents, 0..) |agent, i| {
+        try std.testing.expect(served[i]);
+        try std.testing.expect(has_goal[i]);
+        const body = fixture.data.movementBodyConst(agent).?;
+        const status = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, goals[i], .default, null).status;
+        try std.testing.expect(everyBandPathServed(status));
+        try std.testing.expect(everyBandPathServed(statuses[i]));
+    }
+    return snapshotEveryBand(&fixture, statuses, served);
+}
+
+test "an agent in every band thinks moves and paths at its cadence" {
+    var fixture: EveryBandWorld = .{};
+    try everyBandWorld(&fixture, 0);
+    defer fixture.deinit();
+
+    var served: [every_band_agent_count]bool = @splat(false);
+    var goals: [every_band_agent_count]math.Vec2 = @splat(.{});
+    var statuses: [every_band_agent_count]PathStatus = @splat(.missing);
+    var has_goal: [every_band_agent_count]bool = @splat(false);
+    var path_seen = false;
+    var step_index: u32 = 0;
+    while (step_index < every_band_steps) : (step_index += 1) {
+        var start_positions: [every_band_agent_count]math.Vec2 = undefined;
+        for (fixture.agents, 0..) |agent, i| start_positions[i] = fixture.data.movementBodyConst(agent).?.position;
+
+        const stats = try stepEveryBand(&fixture, false, step_index);
+        const s = fixture.pipeline.scope.currentStep();
+        try std.testing.expectEqual(step_index + 1, s);
+        try std.testing.expectEqual(@as(usize, 4), fixture.pipeline.spatial_index.view().entryCount());
+        const intents = fixture.frame.navigation_intents.mergedItems();
+        const movement_intents = fixture.frame.intents.mergedItems();
+        const requests = fixture.frame.path_requests.mergedItems();
+        if (requests.len > 0) path_seen = true;
+        var due_count: usize = 0;
+        for (every_band_specs) |spec| {
+            if (thinksThisStep(spec.band, false, 0, s)) due_count += 1;
+        }
+        try std.testing.expectEqual(due_count, stats.steering.selected_intent_count);
+        try std.testing.expectEqual(due_count, intents.len);
+        try std.testing.expectEqual(due_count, movement_intents.len);
+        for (fixture.agents, every_band_specs, 0..) |agent, spec, i| {
+            const due = thinksThisStep(spec.band, false, 0, s);
+            try std.testing.expectEqual(due, everyBandThinkSetContains(&fixture, agent));
+            try std.testing.expectEqual(due, everyBandItemsContain(intents, agent));
+            const requested_now = everyBandItemsContain(requests, agent);
+            const body = fixture.data.movementBodyConst(agent).?;
+            if (due) {
+                try std.testing.expect(everyBandMovementIntentContains(movement_intents, agent));
+                const intent = everyBandNavigationIntent(intents, agent) orelse return error.TestExpectedNavigationIntent;
+                const status = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, intent.goal, .default, null).status;
+                try std.testing.expect(everyBandPathServed(status));
+            } else {
+                try std.testing.expect(!everyBandMovementIntentContains(movement_intents, agent));
+                try std.testing.expect(!requested_now);
+            }
+            try std.testing.expect(body.position.x != start_positions[i].x or body.position.y != start_positions[i].y);
+            const metadata = data_test_support.simulationMetadata(&fixture.data, agent).?;
+            try std.testing.expectEqual(spec.band, metadata.tier);
+            try std.testing.expect(metadata.tier != .dormant);
+            try std.testing.expect(everyBandOnAdvancing(&fixture.data, agent));
+        }
+        recordEveryBandDuePaths(&fixture, &served, &goals, &statuses, &has_goal);
+    }
+
+    try std.testing.expect(path_seen);
+    for (fixture.agents, 0..) |agent, i| {
+        try std.testing.expect(has_goal[i]);
+        try std.testing.expect(served[i]);
+        try std.testing.expect(everyBandPathServed(statuses[i]));
+        const body = fixture.data.movementBodyConst(agent).?;
+        const status = fixture.pipeline.pathfinding.statusForWorld(0, body.position, 0, goals[i], .default, null).status;
+        try std.testing.expect(everyBandPathServed(status));
+    }
+}
+
+test "every band results ignore the render visibility window and match worker count" {
+    const serial = try runEveryBandIdentity(0, false);
+    const rewritten = try runEveryBandIdentity(0, true);
+    const threaded = try runEveryBandIdentity(2, false);
+    try std.testing.expectEqualDeep(serial, rewritten);
+    try std.testing.expectEqualDeep(serial, threaded);
 }
 
 const share_test_pathfinding: PathfindingCapacity = .{
@@ -3329,7 +3798,7 @@ const TestAllocatorCounters = struct {
                 break :blk false;
             };
             if (!is_allowed and self.countAt(index) != 0) {
-                std.debug.print("unexpected allocations on owner '{s}': {d}\n", .{ name, self.countAt(index) });
+                if (comptime logging.enabled(.err)) logging.game.err("unexpected allocations on owner '{s}': {d}", .{ name, self.countAt(index) });
                 return error.TestUnexpectedResult;
             }
         }
@@ -3337,8 +3806,9 @@ const TestAllocatorCounters = struct {
 };
 
 /// Test-only `sim_view` covering the whole world extent: every chunk of the
-/// player's level is in view, so nothing on that level leaves the cognition halo
-/// or demotes. A chunkless world yields no region (the full-active fallback).
+/// player's level is in view, so an on-level row stays in the near band. A
+/// chunkless world yields no region, which assigns `lowest`, and cadence still
+/// applies.
 fn fullWorldSimView(world: *const WorldSystem) Rect {
     return .{ .x = 0, .y = 0, .w = world.worldWidthPixels(), .h = world.worldHeightPixels() };
 }
@@ -3353,6 +3823,157 @@ fn markAllAlwaysActive(data: *DataSystem) !void {
         metadata.always_active = true;
         try data.setSimulationMetadata(entity, metadata);
     }
+}
+
+const affect_gather_ai_count: usize = 48;
+
+const AffectGatherStep = struct {
+    rows_len: usize,
+    fear: [47]f32,
+    curiosity: [47]f32,
+    aggression: [47]f32,
+    fatigue: [47]f32,
+    above_threshold_mask: [47]u8,
+    event_count: usize,
+    item_count: usize,
+    sample_count: usize,
+    allocations: usize = 0,
+    rows_len_after: usize = 0,
+    agent_fear: f32,
+    agent_curiosity: f32,
+    agent_aggression: f32,
+    agent_fatigue: f32,
+};
+
+fn setAffectDecayZero(data: *DataSystem, entity: EntityId) !void {
+    try data.setAiAffect(entity, .{});
+    const row = data.aiAffectDenseIndex(entity) orelse return error.TestExpectedEqual;
+    data.ai_affects.set(row, .{
+        .decay_rate_fear = 0,
+        .decay_rate_curiosity = 0,
+        .decay_rate_aggression = 0,
+        .decay_rate_fatigue = 0,
+    });
+}
+
+fn runAffectGatherStep(max_worker_threads: usize) !AffectGatherStep {
+    var world = try shareTestWorld();
+    defer world.deinit();
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    var player = try Player.spawn(&data);
+    const body = data.movementBodyPtr(player.entity).?;
+    body.previous_x.* = 0.0001;
+    body.previous_y.* = 0;
+    body.position_x.* = 0.0001;
+    body.position_y.* = 0;
+
+    var agents: [affect_gather_ai_count]EntityId = undefined;
+    for (&agents, 0..) |*agent, index| {
+        agent.* = try addShareTestAgent(&data, 0, .hostile, false);
+        if (index == 0) continue;
+        try setAffectDecayZero(&data, agent.*);
+    }
+    const sensed = agents[1];
+    try data.setAiPerception(sensed, .{
+        .target_visible = true,
+        .nearest_threat = player.entity,
+        .nearest_threat_dist = 0,
+        .vision_range = 100,
+    });
+    try data.setAiMemory(sensed, .{ .familiarity = 0 });
+    const ai_row = data_test_support.rowOf(&data, sensed, "ai_agent_index") orelse return error.TestExpectedEqual;
+    data.aiAgentSlice().active_behavior[ai_row] = .pursue;
+    try markAllAlwaysActive(&data);
+
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = max_worker_threads });
+    defer threads.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 800, 450, .{
+        .pathfinding = .{ .max_group_fields = 1, .worker_participant_count = threads.participantSlotCount() },
+    });
+    defer pipeline.deinit();
+    try pipeline.reserveFrame(&frame);
+    try frame.stimuli.reserve(stimulus_live_capacity, stimulus_live_capacity);
+    try frame.reserveActionIntents(action_intent_live_capacity, action_intent_live_capacity);
+    if (max_worker_threads > 0) pinPipelineThreadedProfiles(&pipeline, .{ .worker_threads = 2, .items_per_range = 16 });
+
+    const context: SimulationPipelineUpdateContext = .{
+        .data = &data,
+        .frame = &frame,
+        .world = &world,
+        .player = &player,
+        .thread_system = &threads,
+        .delta_seconds = 0.016,
+        .bounds_width = 800,
+        .bounds_height = 450,
+        .sim_view = fullWorldSimView(&world),
+    };
+    frame.beginStep();
+    _ = try pipeline.update(context);
+
+    const affect = data.aiAffectSliceConst();
+    try std.testing.expectEqual(@as(usize, 47), affect.fear.len);
+    var observed: AffectGatherStep = .{
+        .rows_len = pipeline.affect.rows.len,
+        .fear = undefined,
+        .curiosity = undefined,
+        .aggression = undefined,
+        .fatigue = undefined,
+        .above_threshold_mask = undefined,
+        .event_count = frame.events.mergedItems().len,
+        .item_count = if (pipeline.affect.gather_tuner.last_request) |request| request.item_count else 0,
+        .sample_count = pipeline.affect.gather_tuner.sample_count,
+        .agent_fear = (data_test_support.aiAffect(&data, sensed) orelse return error.TestExpectedEqual).fear,
+        .agent_curiosity = (data_test_support.aiAffect(&data, sensed) orelse return error.TestExpectedEqual).curiosity,
+        .agent_aggression = (data_test_support.aiAffect(&data, sensed) orelse return error.TestExpectedEqual).aggression,
+        .agent_fatigue = (data_test_support.aiAffect(&data, sensed) orelse return error.TestExpectedEqual).fatigue,
+    };
+    @memcpy(observed.fear[0..], affect.fear);
+    @memcpy(observed.curiosity[0..], affect.curiosity);
+    @memcpy(observed.aggression[0..], affect.aggression);
+    @memcpy(observed.fatigue[0..], affect.fatigue);
+    @memcpy(observed.above_threshold_mask[0..], affect.above_threshold_mask);
+
+    if (max_worker_threads > 0) {
+        frame.beginStep();
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        const saved = pipeline.affect.allocator;
+        pipeline.affect.allocator = failing.allocator();
+        const stepped = pipeline.update(context);
+        pipeline.affect.allocator = saved;
+        _ = try stepped;
+        observed.allocations = failing.allocations;
+        observed.rows_len_after = pipeline.affect.rows.len;
+    }
+    return observed;
+}
+
+test "affect gather updates are byte-identical serial and threaded on a pipeline step, and after reserve alone allocate nothing (FailingAllocator)" {
+    const serial = try runAffectGatherStep(0);
+    const threaded = try runAffectGatherStep(2);
+    try std.testing.expectEqual(@as(usize, 47), serial.rows_len);
+    try std.testing.expectEqual(@as(usize, 47), threaded.rows_len);
+    try std.testing.expectEqualSlices(f32, &serial.fear, &threaded.fear);
+    try std.testing.expectEqualSlices(f32, &serial.curiosity, &threaded.curiosity);
+    try std.testing.expectEqualSlices(f32, &serial.aggression, &threaded.aggression);
+    try std.testing.expectEqualSlices(f32, &serial.fatigue, &threaded.fatigue);
+    try std.testing.expectEqualSlices(u8, &serial.above_threshold_mask, &threaded.above_threshold_mask);
+    try std.testing.expectEqual(@as(usize, 0), serial.event_count);
+    try std.testing.expectEqual(@as(usize, 0), threaded.event_count);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), serial.agent_fear, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), serial.agent_aggression, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), serial.agent_curiosity, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), serial.agent_fatigue, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), threaded.agent_fear, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), threaded.agent_aggression, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), threaded.agent_curiosity, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), threaded.agent_fatigue, 1e-6);
+    try std.testing.expectEqual(@as(usize, 48), threaded.item_count);
+    try std.testing.expectEqual(@as(usize, 1), threaded.sample_count);
+    try std.testing.expectEqual(@as(usize, 0), threaded.allocations);
+    try std.testing.expectEqual(@as(usize, 47), threaded.rows_len_after);
 }
 
 // The production commit seam (`commitStructuralAndReact`) on an inline thread system,
@@ -3631,8 +4252,9 @@ const ApplyIntentsScenarioResult = struct {
 };
 
 /// `apply_intents_agent_count` wandering agents, each with a movement body, an AI agent,
-/// and a steering agent, so steering emits one movement intent each step. A chunkless
-/// world keeps every agent thinking every step. `max_worker_threads > 0` pins a
+/// and a steering agent, so steering emits one movement intent each step. Every
+/// movement row is marked always-active, so the think set is the whole population.
+/// `max_worker_threads > 0` pins a
 /// 2-worker, 16-item partition (2 apply ranges). A warm step, then a step with every
 /// allocator failing; returns that step's velocities.
 fn runApplyIntentsScenario(max_worker_threads: usize) !ApplyIntentsScenarioResult {
@@ -3651,6 +4273,7 @@ fn runApplyIntentsScenario(max_worker_threads: usize) !ApplyIntentsScenarioResul
         try data.setAiAgent(agent, .{ .active_behavior = .wander, .wander_amplitude = 30, .gain_pursue = 0 });
         try data.setSteeringAgent(agent, growthSteeringTemplate(.{ 0, 0 }).create_entity.steering_agent.?);
     }
+    try markAllAlwaysActive(&data);
 
     var world = WorldSystem{
         .allocator = std.testing.allocator,
@@ -3994,7 +4617,7 @@ const NavSeamFixture = struct {
         self.player = try Player.spawn(&self.data);
         self.player.current_level = 0;
         placePlayerFlush(&self.data, self.player, .{ 5, 3 });
-        self.data.facingPtr(self.player.entity).?.* = .right;
+        try self.data.setFacing(self.player.entity, .{ .direction = .right });
         self.frame = SimulationFrame.init(std.testing.allocator);
         errdefer self.frame.deinit();
         try self.frame.reserveStreams(4, 8, 8, 8, 8, 8);
@@ -4082,18 +4705,31 @@ const NavSeamFixture = struct {
 };
 
 const StructuralBurstOutcome = struct {
-    failed: bool,
     bodies: usize,
+    structural_events: usize,
+    deferred: usize,
+    deferred_x: f32,
+    resumed_bodies: usize = 0,
+    resumed_events: usize = 0,
+    resumed_deferred: usize = 0,
 };
 
 const structural_burst_max_creates: usize = 20;
+
+fn deferredCreateX(frame: *const SimulationFrame) f32 {
+    const live = frame.deferredStructuralItems();
+    if (live.len == 0) return 0;
+    const body = live[0].create_entity.movement_body orelse return 0;
+    return body.position.x;
+}
 
 /// Commits `create_count` 4-event creates against the structural share of a
 /// `structuralEventHeadroom(1, 0)` caller headroom (15) plus the pipeline's own
 /// `pipeline_structural_event_share` (64) = 79 events, on a minimal pipeline with 2
 /// perception/affect observers. With `saturate_other_producers`, every other producer's share is filled
-/// first, so only the structural share is left in the shared bound.
-fn commitStructuralBurst(create_count: usize, saturate_other_producers: bool) !StructuralBurstOutcome {
+/// first, so only the structural share is left in the shared bound. `worker_threads` is the
+/// seam's pool. A retained create is committed on the next `beginStep`.
+fn commitStructuralBurst(create_count: usize, saturate_other_producers: bool, worker_threads: usize) !StructuralBurstOutcome {
     var world = try minimalSyncWorld();
     defer world.deinit();
     var data = DataSystem.init(std.testing.allocator);
@@ -4133,17 +4769,145 @@ fn commitStructuralBurst(create_count: usize, saturate_other_producers: bool) !S
     std.debug.assert(create_count <= commands.len);
     for (commands[0..create_count], 0..) |*command, index| command.* = responderTemplate(index, .dynamic);
     try writeStructuralCommands(&frame, commands[0..create_count]);
-    const events_before = frame.events.mergedItems().len;
-    const bodies_before = data.movementBodySliceConst().entities.len;
 
-    _ = commitSeamInline(&pipeline, &frame, &data, &world) catch |err| {
-        try std.testing.expectEqual(error.EventCapacityExceeded, err);
-        // Rejected before mutation: no rows, no events.
-        try std.testing.expectEqual(bodies_before, data.movementBodySliceConst().entities.len);
-        try std.testing.expectEqual(events_before, frame.events.mergedItems().len);
-        return .{ .failed = true, .bodies = data.movementBodySliceConst().entities.len };
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = worker_threads });
+    defer threads.deinit();
+    _ = try pipeline.commitStructuralAndReact(&frame, &data, &world, &threads);
+    var outcome = StructuralBurstOutcome{
+        .bodies = data.movementBodySliceConst().entities.len,
+        .structural_events = frame.events.stats.structural_commit_stage,
+        .deferred = frame.deferredStructuralItems().len,
+        .deferred_x = deferredCreateX(&frame),
     };
-    return .{ .failed = false, .bodies = data.movementBodySliceConst().entities.len };
+    if (outcome.deferred != 0) {
+        frame.beginStep();
+        try std.testing.expectEqual(outcome.deferred, frame.deferredStructuralItems().len);
+        _ = try pipeline.commitStructuralAndReact(&frame, &data, &world, &threads);
+        outcome.resumed_bodies = data.movementBodySliceConst().entities.len;
+        outcome.resumed_events = frame.events.stats.structural_commit_stage;
+        outcome.resumed_deferred = frame.deferredStructuralItems().len;
+    }
+    return outcome;
+}
+
+const OverShareStaticOutcome = struct {
+    bodies: usize,
+    nav_region_invalidated: usize,
+    applied_blocked: bool,
+    tail_absent: bool,
+    deferred_x: f32,
+};
+
+// Share `pipeline_structural_event_share` (64) admits 16 creates of 4 events. Fifteen
+// dynamic creates and one static at cell (0, 0) commit; the next static stays deferred.
+// Fresh commands sit past that cut. Collider indices and nav marks are reserved to the
+// applied prefix. `mergedItems().len` and the deferred backlog are past that capacity.
+fn commitOverShareStatic(worker_threads: usize) !OverShareStaticOutcome {
+    const create_events: usize = 4;
+    const applied = pipeline_structural_event_share / create_events;
+    const tail_x: f32 = 64;
+    var world = try minimalSyncWorld();
+    defer world.deinit();
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 64, 64, .{
+        .movement_body_capacity = applied,
+        .structural_headroom = 0,
+        .pathfinding = sync_test_pathfinding,
+        .navigation_world = &world,
+    });
+    defer pipeline.deinit();
+    try frame.reserveStreams(pipeline.eventCapacitySum(), 0, 4, 4, 4, 4 + pipeline.structuralCommandHeadroom());
+    try pipeline.reserve(&frame, applied);
+    const share = maxEventsPerStep(.structural_commit, pipeline.eventBudgets());
+    try std.testing.expectEqual(pipeline_structural_event_share, share);
+    try std.testing.expectEqual(@as(usize, 0), share % create_events);
+    try std.testing.expectEqual(applied * create_events, share);
+
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = worker_threads });
+    defer threads.deinit();
+    frame.beginStep();
+    try writeStructuralCommands(&frame, &.{responderTemplate(0, .static)});
+    _ = try pipeline.commitStructuralAndReact(&frame, &data, &world, &threads);
+    frame.beginStep();
+    try writeStructuralCommands(&frame, &.{.{ .destroy_entity = data.movementBodySliceConst().entities[0] }});
+    _ = try pipeline.commitStructuralAndReact(&frame, &data, &world, &threads);
+    try std.testing.expectEqual(@as(usize, 0), data.movementBodySliceConst().entities.len);
+    try std.testing.expect(!pipeline.pathfinding.graph.grid(0).?.isBlockedCell(.{ .x = 0, .y = 0 }));
+    try std.testing.expect(!pipeline.pathfinding.hasPendingNavUpdates(&world));
+    try std.testing.expect(!pipeline.static_colliders.hasPendingChanges());
+    try std.testing.expectEqual(@as(usize, 0), pipeline.pathfinding.nav_marks.items.len);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    const collider_allocator = pipeline.static_colliders.allocator;
+    const path_allocator = pipeline.pathfinding.allocator;
+    defer pipeline.static_colliders.allocator = collider_allocator;
+    defer pipeline.pathfinding.allocator = path_allocator;
+    pipeline.static_colliders.allocator = failing.allocator();
+    pipeline.pathfinding.allocator = failing.allocator();
+    try pipeline.reserveStaticColliders(&data, applied);
+
+    const slots = data.slots.items.len;
+    const index_capacity = pipeline.static_colliders.row_of_index.capacity;
+    const mark_capacity = pipeline.pathfinding.nav_marks.capacity;
+    const index_need: usize = if (index_capacity >= slots) index_capacity - slots + 1 else 1;
+    const mark_need = mark_capacity / 2 + 1;
+    const backlog = @max(applied + 1, @max(index_need, mark_need));
+    const deferred_commands = try std.testing.allocator.alloc(StructuralCommand, backlog);
+    defer std.testing.allocator.free(deferred_commands);
+    const fresh_commands = try std.testing.allocator.alloc(StructuralCommand, backlog);
+    defer std.testing.allocator.free(fresh_commands);
+    for (deferred_commands, 0..) |*command, index| {
+        if (index == applied - 1) {
+            command.* = responderTemplate(0, .static);
+        } else if (index == applied) {
+            command.* = responderTemplate(1, .static);
+        } else {
+            command.* = responderTemplate(index + 2, .dynamic);
+        }
+    }
+    for (fresh_commands, 0..) |*command, index| command.* = responderTemplate(index + 2, .dynamic);
+
+    frame.beginStep();
+    try writeStructuralCommands(&frame, deferred_commands);
+    _ = try frame.applyStructuralCommandsBudgeted(&data, .{ .structural_event_share = 0 });
+    try std.testing.expectEqual(backlog, frame.deferredStructuralItems().len);
+    try std.testing.expectEqual(@as(usize, 0), data.movementBodySliceConst().entities.len);
+    frame.beginStep();
+    try writeStructuralCommands(&frame, fresh_commands);
+    const fresh_len = frame.structural_commands.mergedItems().len;
+    const deferred_len = frame.deferredStructuralItems().len;
+    try std.testing.expectEqual(backlog, fresh_len);
+    try std.testing.expectEqual(backlog, deferred_len);
+    try std.testing.expect(fresh_len > applied and deferred_len > applied);
+    try std.testing.expectEqual(index_capacity, pipeline.static_colliders.row_of_index.capacity);
+    try std.testing.expectEqual(mark_capacity, pipeline.pathfinding.nav_marks.capacity);
+
+    const allocations_before = failing.allocations;
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    _ = try pipeline.commitStructuralAndReact(&frame, &data, &world, &threads);
+    try std.testing.expectEqual(allocations_before, failing.allocations);
+
+    var tail_absent = true;
+    for (data.movementBodySliceConst().entities) |entity| {
+        if (data.movementBodyConst(entity).?.position.x == tail_x) tail_absent = false;
+    }
+    const outcome = OverShareStaticOutcome{
+        .bodies = data.movementBodySliceConst().entities.len,
+        .nav_region_invalidated = frame.events.stats.nav_region_invalidated,
+        .applied_blocked = pipeline.pathfinding.graph.grid(0).?.isBlockedCell(.{ .x = 0, .y = 0 }),
+        .tail_absent = tail_absent,
+        .deferred_x = deferredCreateX(&frame),
+    };
+    try std.testing.expectError(error.OutOfMemory, pipeline.reserveStaticColliders(&data, fresh_len));
+    try std.testing.expectError(error.OutOfMemory, pipeline.reserveStaticColliders(&data, deferred_len));
+    return outcome;
 }
 
 /// A static solid box of `size` from its min corner `position`.
@@ -4234,6 +4998,7 @@ test "pipeline skips NPC plane traversal for dormant tier but still falls active
         .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     });
+    try data.setCollisionBounds(dormant_npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
     try data.setAiAgent(dormant_npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
     try data.setWorldLevel(dormant_npc, 0);
     // Tier must be set before overwriting position: setSimulationTier snaps
@@ -4258,6 +5023,7 @@ test "pipeline skips NPC plane traversal for dormant tier but still falls active
         .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     });
+    try data.setCollisionBounds(active_npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
     try data.setAiAgent(active_npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
     try data.setWorldLevel(active_npc, 0);
     try data.setSimulationTier(active_npc, .locomotion);
@@ -4308,16 +5074,14 @@ test "pipeline runs the perception stage scoped to cognition-tier ai agents with
     defer data.deinit();
     var player = try Player.spawn(&data);
 
-    // Cognition-tier observer (default tier): included in the halo and think
-    // lists, so it becomes both an AI gather row and a perception gather row.
+    // Default tier is cognition. Both AI rows are in the population list.
     const observer = try data.createEntity();
     try data.setMovementBody(observer, .{ .position = .{ .x = 50, .y = 50 }, .previous_position = .{ .x = 50, .y = 50 }, .velocity = .{}, .speed = 20 });
     try data.setAiAgent(observer, .{ .active_behavior = .wander, .gain_pursue = 0 });
     try data.setAiPerception(observer, .{ .vision_range = 100 });
 
-    // Locomotion-tier: `gatherAiPopulations` excludes it (tier.allowsCognition()
-    // is false), so it must never enter perception's gather either — proves
-    // perception shares AI's exact scoped population rather than its own.
+    // Locomotion still allows cognition, so this row stays in the population list.
+    // Perception and AI read the due-group think set, not that list.
     const out_of_scope = try data.createEntity();
     try data.setMovementBody(out_of_scope, .{ .position = .{ .x = 60, .y = 60 }, .previous_position = .{ .x = 60, .y = 60 }, .velocity = .{}, .speed = 20 });
     try data.setAiAgent(out_of_scope, .{ .active_behavior = .wander, .gain_pursue = 0 });
@@ -4360,13 +5124,12 @@ test "pipeline runs the perception stage scoped to cognition-tier ai agents with
         .sim_view = fullWorldSimView(&world),
     });
 
-    // Scoping: perception's gather ran only over the cognition-tier ai agent,
-    // matching AI's own scoped population (both read the same think list)
-    // even though two entities in `DataSystem` carry `AiPerception`. With a
-    // struct-literal world (`cognition_region == null`) halo == think.
-    try std.testing.expectEqual(@as(usize, 1), pipeline.ai.rows.len);
-    try std.testing.expectEqual(@as(usize, 1), pipeline.perception.rows.len);
-    try std.testing.expectEqual(@as(usize, 1), pipeline.spatial_index.view().entryCount());
+    // The index is every AI row. Perception and AI read the due-group think set.
+    // A null region assigns `lowest`; cadence still applies.
+    const think_len = pipeline.scope.ai_cognition_indices.items.len;
+    try std.testing.expectEqual(think_len, pipeline.ai.rows.len);
+    try std.testing.expectEqual(think_len, pipeline.perception.rows.len);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.spatial_index.view().entryCount());
     try std.testing.expectEqual(@as(usize, 0), frame.events.stats.entity_perceived);
     try std.testing.expectEqual(@as(usize, 0), frame.events.stats.entity_lost);
     try std.testing.expectEqual(@as(usize, 0), frame.events.stats.dropped);
@@ -4704,7 +5467,7 @@ test "pipeline commits the dig stage's world edit before the tile gate reads wal
     // Player stands underground at cell (5,3) facing right, so this step's dig
     // mines a walkable tunnel at (6,3) -- the cell the NPC crosses into.
     placePlayerFlush(&data, player, .{ 5, 3 });
-    data.facingPtr(player.entity).?.* = .right;
+    try data.setFacing(player.entity, .{ .direction = .right });
 
     // Level 1 is solid dirt: the forward cell blocks movement until dig mines it.
     try std.testing.expect(world.levelBlocksMovement(1, 6, 3));
@@ -5050,6 +5813,7 @@ test "pipeline plane traversal batches fall landing tile events into one range" 
             .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
             .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         });
+        try data.setCollisionBounds(npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
         try data.setAiAgent(npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
         try data.setWorldLevel(npc, 0);
         try data.setSimulationTier(npc, .locomotion);
@@ -5148,6 +5912,7 @@ test "plane traversal event capacity miss leaves landing tiles unchanged" {
         .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
     });
+    try data.setCollisionBounds(npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
     try data.setAiAgent(npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
     try data.setWorldLevel(npc, 0);
     try data.setSimulationTier(npc, .locomotion);
@@ -5223,6 +5988,7 @@ test "plane traversal multi-entity world_level attach OOM leaves landings uncarv
             .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
             .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         });
+        try data.setCollisionBounds(npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
         try data.setAiAgent(npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
         try data.setSimulationTier(npc, .locomotion);
         try std.testing.expect(data.worldLevelConst(npc) == null);
@@ -5280,6 +6046,7 @@ test "plane traversal multi-fall after its reserve commits and publishes allocat
             .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
             .marker_color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
         });
+        try data.setCollisionBounds(npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
         try data.setAiAgent(npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
         try data.setWorldLevel(npc, 0);
         try data.setSimulationTier(npc, .locomotion);
@@ -5360,7 +6127,7 @@ test "pipeline commits the dig stage's stimulus before perception reads it in th
     // Player at cell (5,3) facing right punches a hole at (6,3) on level 0, whose
     // cell-center is the stimulus position.
     placePlayerFlush(&data, player, .{ 5, 3 });
-    data.facingPtr(player.entity).?.* = .right;
+    try data.setFacing(player.entity, .{ .direction = .right });
 
     // Cognition-tier AiPerception observer at cell (7,3) -- within earshot of the
     // dig cell (6,3), same level, but far enough that it never steps onto the hole.
@@ -5802,7 +6569,7 @@ test "dig stage reserves its world edit before promoting, so a failed reserve ke
     try data.setWorldLevel(player.entity, 1);
     // Cell (3,3), facing right: the ramp goes into level 1's solid cell (4,3).
     placePlayerFlush(&data, player, .{ 3, 3 });
-    data.facingPtr(player.entity).?.* = .right;
+    try data.setFacing(player.entity, .{ .direction = .right });
 
     var frame = SimulationFrame.init(std.testing.allocator);
     defer frame.deinit();
@@ -6103,7 +6870,7 @@ test "captureActionIntent stamps faced cell matching dig targeting" {
     };
     defer world.deinit();
     placePlayerFlush(&data, player, .{ 3, 3 });
-    data.facingPtr(player.entity).?.* = .right;
+    try data.setFacing(player.entity, .{ .direction = .right });
     player.current_level = 2;
 
     var frame = SimulationFrame.init(std.testing.allocator);
@@ -6131,7 +6898,7 @@ test "captureActionIntent stamps faced cell matching dig targeting" {
     // Facing change must move the stamp (shared dig helper).
     frame.beginStep();
     pipeline.interact_held_last = false;
-    data.facingPtr(player.entity).?.* = .down;
+    try data.setFacing(player.entity, .{ .direction = .down });
     input.setHeld(.interact, true);
     pipeline.captureActionIntent(&input, &frame, player, &data, &world);
     const down_intent = frame.action_intents.mergedItems()[0];
@@ -6384,7 +7151,7 @@ test "sticky dig linger reaches every stagger phase within the linger window" {
     var player = try Player.spawn(&data);
     player.current_level = 0;
     placePlayerFlush(&data, player, .{ 5, 3 });
-    data.facingPtr(player.entity).?.* = .right;
+    try data.setFacing(player.entity, .{ .direction = .right });
 
     const dig_stimulus_x: f32 = 6 * 32 + 16;
     const dig_stimulus_y: f32 = 3 * 32 + 16;
@@ -6758,6 +7525,7 @@ test "after population growth the seam's stream range counts are the binding res
     try addSealedGoalBoxes(&data);
     const crate = try data.createEntity();
     try data.setMovementBody(crate, .{ .position = .{ .x = 0, .y = 0 } });
+    try data.setCollisionResponse(crate, .{});
     try data.setDestructible(crate, .{ .hit_points = 1 });
 
     var frame = SimulationFrame.init(std.testing.allocator);
@@ -6907,6 +7675,818 @@ test "population sync at an unchanged population allocates nothing" {
     swap.restore(.{ .pipeline = &pipeline, .frame = &frame, .data = &data, .world = &world, .threads = &threads });
     try std.testing.expect(!(try unchanged).grew);
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+}
+
+test "population sync does not grow navigation, movement, or path-request streams when bodies or bounds exceed AI and steering rows" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    for (0..2) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+        try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+    }
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 64, 64, .{
+        .movement_body_capacity = 4,
+        .pathfinding = sync_test_pathfinding,
+    });
+    defer pipeline.deinit();
+    try pipeline.reserveFrame(&frame);
+    try std.testing.expectEqual(@as(usize, 4), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 1), pipeline.navigationIntentRangeCount());
+    try std.testing.expectEqual(@as(usize, 1), pipeline.steeringStreamRangeCount());
+
+    for (0..30) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+    }
+    for (0..8) |_| {
+        const entity = try data.createEntity();
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+    }
+    const navigation_values = frame.navigation_intents.values.capacity;
+    const navigation_counts = frame.navigation_intents.counts.capacity;
+    const intent_values = frame.intents.values.capacity;
+    const intent_counts = frame.intents.counts.capacity;
+    const request_values = frame.path_requests.values.capacity;
+    const request_counts = frame.path_requests.counts.capacity;
+
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 1), pipeline.steeringStreamRangeCount());
+    try std.testing.expectEqual(navigation_values, frame.navigation_intents.values.capacity);
+    try std.testing.expectEqual(navigation_counts, frame.navigation_intents.counts.capacity);
+    try std.testing.expectEqual(intent_values, frame.intents.values.capacity);
+    try std.testing.expectEqual(intent_counts, frame.intents.counts.capacity);
+    try std.testing.expectEqual(request_values, frame.path_requests.values.capacity);
+    try std.testing.expectEqual(request_counts, frame.path_requests.counts.capacity);
+    try std.testing.expect(frame.structural_commands.values.capacity >= pipeline.movement_body_capacity + pipeline.structuralCommandHeadroom());
+}
+
+test "population sync grows navigation streams from AI rows and movement and path-request streams from steering rows under a larger body capacity" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    for (0..2) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+        try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+    }
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 64, 64, .{
+        .movement_body_capacity = 80,
+        .pathfinding = sync_test_pathfinding,
+    });
+    defer pipeline.deinit();
+    try pipeline.reserveFrame(&frame);
+
+    for (0..10) |_| {
+        const entity = try data.createEntity();
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+    }
+    const intent_values = frame.intents.values.capacity;
+    const request_values = frame.path_requests.values.capacity;
+    const structural_values = frame.structural_commands.values.capacity;
+    const navigation_sync = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expect(navigation_sync.grew);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 1), pipeline.navigationIntentRangeCount());
+    try std.testing.expect(frame.navigation_intents.values.capacity >= 48);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(intent_values, frame.intents.values.capacity);
+    try std.testing.expectEqual(request_values, frame.path_requests.values.capacity);
+    try std.testing.expectEqual(structural_values, frame.structural_commands.values.capacity);
+
+    const navigation_values = frame.navigation_intents.values.capacity;
+    for (0..10) |_| {
+        const entity = try data.createEntity();
+        try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+    }
+    const steering_sync = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expect(steering_sync.grew);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 3), pipeline.steeringStreamRangeCount());
+    try std.testing.expect(frame.intents.values.capacity >= 48);
+    try std.testing.expect(frame.path_requests.values.capacity >= 48);
+    try std.testing.expect(frame.intents.counts.capacity >= 3);
+    try std.testing.expect(frame.path_requests.counts.capacity >= 3);
+    try std.testing.expectEqual(navigation_values, frame.navigation_intents.values.capacity);
+}
+
+fn expectFailingSyncUpdate(
+    pipeline: *SimulationPipeline,
+    frame: *SimulationFrame,
+    data: *DataSystem,
+    world: *WorldSystem,
+    threads: *ThreadSystem,
+    player: *Player,
+) !void {
+    const goals = pipeline.pathfinding.goals.limit;
+    const ai_rows = pipeline.scope.ai_rows_reserved;
+    const agents = pipeline.steering.agents_reserved;
+    const intents = pipeline.steering.intents_reserved;
+    const think_keys = pipeline.scope.think_keys.capacity;
+    const move_dest = pipeline.scope.move_dest.capacity;
+    const pack_stamp = pipeline.scope.pack_stamp.capacity;
+    const pack_rows = pipeline.scope.pack_rows_reserved;
+    const runtime_rows = pipeline.steering.runtime_rows.capacity;
+    const intent_rows = pipeline.steering.intent_rows.capacity;
+    const context: SimulationPipelineUpdateContext = .{
+        .data = data,
+        .frame = frame,
+        .world = world,
+        .player = player,
+        .thread_system = threads,
+        .delta_seconds = 0.016,
+        .bounds_width = 800,
+        .bounds_height = 450,
+        .sim_view = fullWorldSimView(world),
+    };
+    // Scratch capacities must already hold this update. The next one allocates nothing.
+    frame.beginStep();
+    _ = try pipeline.update(context);
+    try std.testing.expectEqual(goals, pipeline.pathfinding.goals.limit);
+    try std.testing.expectEqual(ai_rows, pipeline.scope.ai_rows_reserved);
+    try std.testing.expectEqual(agents, pipeline.steering.agents_reserved);
+    try std.testing.expectEqual(intents, pipeline.steering.intents_reserved);
+    try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+    try std.testing.expectEqual(move_dest, pipeline.scope.move_dest.capacity);
+    try std.testing.expectEqual(pack_stamp, pipeline.scope.pack_stamp.capacity);
+    try std.testing.expectEqual(pack_rows, pipeline.scope.pack_rows_reserved);
+    try std.testing.expectEqual(runtime_rows, pipeline.steering.runtime_rows.capacity);
+    try std.testing.expectEqual(intent_rows, pipeline.steering.intent_rows.capacity);
+
+    frame.beginStep();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    var swap: TestAllocatorSwap = .{};
+    const targets: TestAllocatorSwap.Targets = .{ .pipeline = pipeline, .frame = frame, .data = data, .world = world, .threads = threads };
+    swap.install(targets, .uniform(failing.allocator()));
+    const result = pipeline.update(context);
+    swap.restore(targets);
+    _ = try result;
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expectEqual(goals, pipeline.pathfinding.goals.limit);
+    try std.testing.expectEqual(ai_rows, pipeline.scope.ai_rows_reserved);
+    try std.testing.expectEqual(agents, pipeline.steering.agents_reserved);
+    try std.testing.expectEqual(intents, pipeline.steering.intents_reserved);
+    try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+    try std.testing.expectEqual(move_dest, pipeline.scope.move_dest.capacity);
+    try std.testing.expectEqual(pack_stamp, pipeline.scope.pack_stamp.capacity);
+    try std.testing.expectEqual(pack_rows, pipeline.scope.pack_rows_reserved);
+    try std.testing.expectEqual(runtime_rows, pipeline.steering.runtime_rows.capacity);
+    try std.testing.expectEqual(intent_rows, pipeline.steering.intent_rows.capacity);
+}
+
+test "population sync does not grow scope AI lists, steering scratch, or the goal table when bodies or bounds exceed AI and steering rows" {
+    var world = try minimalSyncWorld();
+    defer world.deinit();
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    var player = try Player.spawn(&data);
+    for (0..2) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+        try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+    }
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+    defer threads.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 800, 450, .{
+        .movement_body_capacity = 4,
+        .pathfinding = sync_test_pathfinding,
+    });
+    defer pipeline.deinit();
+    try pipeline.reserveFrame(&frame);
+    try frame.stimuli.reserve(stimulus_live_capacity, stimulus_live_capacity);
+    try frame.reserveActionIntents(action_intent_live_capacity, action_intent_live_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.pathfinding.goals.limit);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering.agents_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering.intents_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering_stream_capacity);
+    const think_keys = pipeline.scope.think_keys.capacity;
+    const pack_holes = pipeline.scope.pack_holes.capacity;
+    const pack_stamp = pipeline.scope.pack_stamp.capacity;
+    const move_dest = pipeline.scope.move_dest.capacity;
+    const ai_halo = pipeline.scope.ai_population_indices.capacity;
+    const ai_cognition = pipeline.scope.ai_cognition_indices.capacity;
+    const runtime_rows = pipeline.steering.runtime_rows.capacity;
+    const intent_rows = pipeline.steering.intent_rows.capacity;
+    const collision_before = pipeline.scope.collision_indices.capacity;
+    const plane_scratch_before = pipeline.dig.plane_scratch_reserved;
+
+    for (0..30) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+    }
+    for (0..8) |_| {
+        const entity = try data.createEntity();
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+    }
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.pathfinding.goals.limit);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.scope.pack_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.pack_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering.agents_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering.intents_reserved);
+    try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+    try std.testing.expectEqual(pack_holes, pipeline.scope.pack_holes.capacity);
+    try std.testing.expectEqual(pack_stamp, pipeline.scope.pack_stamp.capacity);
+    try std.testing.expectEqual(move_dest, pipeline.scope.move_dest.capacity);
+    try std.testing.expectEqual(ai_halo, pipeline.scope.ai_population_indices.capacity);
+    try std.testing.expectEqual(ai_cognition, pipeline.scope.ai_cognition_indices.capacity);
+    try std.testing.expectEqual(runtime_rows, pipeline.steering.runtime_rows.capacity);
+    try std.testing.expectEqual(intent_rows, pipeline.steering.intent_rows.capacity);
+    try std.testing.expect(pipeline.scope.collision_indices.capacity >= 80);
+    try std.testing.expect(pipeline.scope.collision_indices.capacity > collision_before);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.plane_entry.reserved_items);
+    try std.testing.expect(pipeline.dig.plane_scratch_reserved > plane_scratch_before);
+    try expectFailingSyncUpdate(&pipeline, &frame, &data, &world, &threads, &player);
+}
+
+test "population sync grows scope AI lists and the goal table from AI rows and steering scratch from its own rows under a larger body capacity" {
+    var world = try minimalSyncWorld();
+    defer world.deinit();
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    var player = try Player.spawn(&data);
+    for (0..2) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+        try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+    }
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+    defer threads.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 800, 450, .{
+        .movement_body_capacity = 80,
+        .pathfinding = sync_test_pathfinding,
+    });
+    defer pipeline.deinit();
+    try pipeline.reserveFrame(&frame);
+    try frame.stimuli.reserve(stimulus_live_capacity, stimulus_live_capacity);
+    try frame.reserveActionIntents(action_intent_live_capacity, action_intent_live_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.pathfinding.goals.limit);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering.agents_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering.intents_reserved);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.plane_entry.reserved_items);
+    try std.testing.expect(pipeline.scope.collision_indices.capacity >= 80);
+    try std.testing.expect(pipeline.scope.think_keys.capacity < 80);
+    try std.testing.expect(pipeline.steering.runtime_rows.capacity < 80);
+    try std.testing.expect(pipeline.steering.intent_rows.capacity < 80);
+
+    for (0..10) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+    }
+    const think_keys = pipeline.scope.think_keys.capacity;
+    const move_dest = pipeline.scope.move_dest.capacity;
+    const intent_rows = pipeline.steering.intent_rows.capacity;
+    const runtime_rows = pipeline.steering.runtime_rows.capacity;
+    const collision_indices = pipeline.scope.collision_indices.capacity;
+    const plane_items = pipeline.plane_entry.reserved_items;
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.pathfinding.goals.limit);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.scope.ai_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.scope.pack_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.pack_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.steering.intents_reserved);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.steering.agents_reserved);
+    try std.testing.expect(pipeline.scope.think_keys.capacity > think_keys);
+    try std.testing.expect(pipeline.scope.move_dest.capacity >= move_dest);
+    try std.testing.expect(pipeline.steering.intent_rows.capacity >= intent_rows);
+    try std.testing.expectEqual(runtime_rows, pipeline.steering.runtime_rows.capacity);
+    try std.testing.expectEqual(collision_indices, pipeline.scope.collision_indices.capacity);
+    try std.testing.expectEqual(plane_items, pipeline.plane_entry.reserved_items);
+    const think_keys_synced = pipeline.scope.think_keys.capacity;
+    const move_dest_synced = pipeline.scope.move_dest.capacity;
+    const intent_rows_synced = pipeline.steering.intent_rows.capacity;
+    try expectFailingSyncUpdate(&pipeline, &frame, &data, &world, &threads, &player);
+    try std.testing.expectEqual(think_keys_synced, pipeline.scope.think_keys.capacity);
+    try std.testing.expectEqual(move_dest_synced, pipeline.scope.move_dest.capacity);
+    try std.testing.expectEqual(intent_rows_synced, pipeline.steering.intent_rows.capacity);
+    try std.testing.expectEqual(runtime_rows, pipeline.steering.runtime_rows.capacity);
+    try std.testing.expectEqual(collision_indices, pipeline.scope.collision_indices.capacity);
+    try std.testing.expectEqual(plane_items, pipeline.plane_entry.reserved_items);
+
+    for (0..10) |_| {
+        const entity = try data.createEntity();
+        try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+    }
+    const intent_rows_held = pipeline.steering.intent_rows.capacity;
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.steering.agents_reserved);
+    try std.testing.expect(pipeline.steering.runtime_rows.capacity > runtime_rows);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.pathfinding.goals.limit);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.scope.ai_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.scope.pack_rows_reserved);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.pack_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.steering.intents_reserved);
+    try std.testing.expectEqual(intent_rows_held, pipeline.steering.intent_rows.capacity);
+    const runtime_rows_synced = pipeline.steering.runtime_rows.capacity;
+    try expectFailingSyncUpdate(&pipeline, &frame, &data, &world, &threads, &player);
+    try std.testing.expectEqual(runtime_rows_synced, pipeline.steering.runtime_rows.capacity);
+    try std.testing.expectEqual(intent_rows_held, pipeline.steering.intent_rows.capacity);
+    try std.testing.expectEqual(think_keys_synced, pipeline.scope.think_keys.capacity);
+    try std.testing.expectEqual(move_dest_synced, pipeline.scope.move_dest.capacity);
+}
+
+test "population sync reserves pack scratch from perception, memory, or affect without growing scope AI lists" {
+    // Perception on bodies, no new AI.
+    {
+        var world = try minimalSyncWorld();
+        defer world.deinit();
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        var player = try Player.spawn(&data);
+        for (0..2) |index| {
+            const entity = try data.createEntity();
+            try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+            try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+            try data.setAiAgent(entity, .{ .active_behavior = .wander });
+            try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+        }
+        var frame = SimulationFrame.init(std.testing.allocator);
+        defer frame.deinit();
+        var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+        defer threads.deinit();
+        var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 800, 450, .{
+            .movement_body_capacity = 4,
+            .pathfinding = sync_test_pathfinding,
+        });
+        defer pipeline.deinit();
+        try pipeline.reserveFrame(&frame);
+        try frame.stimuli.reserve(stimulus_live_capacity, stimulus_live_capacity);
+        try frame.reserveActionIntents(action_intent_live_capacity, action_intent_live_capacity);
+        try std.testing.expectEqual(@as(usize, 4), pipeline.movement_body_capacity);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.scope.pack_rows_reserved);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.pathfinding.goals.limit);
+
+        for (0..200) |index| {
+            const entity = try data.createEntity();
+            try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+            try data.setAiPerception(entity, .{});
+        }
+        try std.testing.expectEqual(@as(usize, 203), data.populationRowCounts().population());
+        const think_keys = pipeline.scope.think_keys.capacity;
+        const ai_halo = pipeline.scope.ai_population_indices.capacity;
+        const ai_cognition = pipeline.scope.ai_cognition_indices.capacity;
+        const pack_stamp = pipeline.scope.pack_stamp.capacity;
+        const sync = try pipeline.syncPopulationCapacity(&frame, &data);
+        try std.testing.expect(sync.grew);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.movement_body_capacity);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.scope.pack_rows_reserved);
+        try std.testing.expect(pipeline.scope.pack_stamp.capacity >= 320);
+        try std.testing.expect(pipeline.scope.pack_stamp.capacity > pack_stamp);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.pathfinding.goals.limit);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.steering.agents_reserved);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.steering.intents_reserved);
+        try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+        try std.testing.expectEqual(ai_halo, pipeline.scope.ai_population_indices.capacity);
+        try std.testing.expectEqual(ai_cognition, pipeline.scope.ai_cognition_indices.capacity);
+        try std.testing.expect(pipeline.scope.collision_indices.capacity >= 320);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.plane_entry.reserved_items);
+        const pack_stamp_synced = pipeline.scope.pack_stamp.capacity;
+        const pack_rows_synced = pipeline.scope.pack_rows_reserved;
+        const pack_scratch_synced = pipeline.pack_scratch_capacity;
+        const ai_rows_synced = pipeline.scope.ai_rows_reserved;
+        try expectFailingSyncUpdate(&pipeline, &frame, &data, &world, &threads, &player);
+        try std.testing.expectEqual(pack_stamp_synced, pipeline.scope.pack_stamp.capacity);
+        try std.testing.expectEqual(pack_rows_synced, pipeline.scope.pack_rows_reserved);
+        try std.testing.expectEqual(pack_scratch_synced, pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(ai_rows_synced, pipeline.scope.ai_rows_reserved);
+        try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+        try std.testing.expectEqual(ai_halo, pipeline.scope.ai_population_indices.capacity);
+        try std.testing.expectEqual(ai_cognition, pipeline.scope.ai_cognition_indices.capacity);
+    }
+
+    // Memory, no new body and no AI.
+    {
+        var world = try minimalSyncWorld();
+        defer world.deinit();
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        var player = try Player.spawn(&data);
+        for (0..2) |index| {
+            const entity = try data.createEntity();
+            try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+            try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+            try data.setAiAgent(entity, .{ .active_behavior = .wander });
+            try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+        }
+        var frame = SimulationFrame.init(std.testing.allocator);
+        defer frame.deinit();
+        var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+        defer threads.deinit();
+        var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 800, 450, .{
+            .movement_body_capacity = 80,
+            .pathfinding = sync_test_pathfinding,
+        });
+        defer pipeline.deinit();
+        try pipeline.reserveFrame(&frame);
+        try frame.stimuli.reserve(stimulus_live_capacity, stimulus_live_capacity);
+        try frame.reserveActionIntents(action_intent_live_capacity, action_intent_live_capacity);
+        try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+
+        for (0..200) |_| {
+            const entity = try data.createEntity();
+            try data.setAiMemory(entity, .{});
+        }
+        try std.testing.expectEqual(@as(usize, 3), data.populationRowCounts().population());
+        const think_keys = pipeline.scope.think_keys.capacity;
+        const ai_halo = pipeline.scope.ai_population_indices.capacity;
+        const ai_cognition = pipeline.scope.ai_cognition_indices.capacity;
+        const pack_stamp = pipeline.scope.pack_stamp.capacity;
+        const collision_indices = pipeline.scope.collision_indices.capacity;
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        var swap: TestAllocatorSwap = .{};
+        const targets: TestAllocatorSwap.Targets = .{ .pipeline = &pipeline, .frame = &frame, .data = &data, .world = &world, .threads = &threads };
+        swap.install(targets, .uniform(failing.allocator()));
+        const failed = pipeline.syncPopulationCapacity(&frame, &data);
+        swap.restore(targets);
+        try std.testing.expectError(error.OutOfMemory, failed);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.scope.pack_rows_reserved);
+        try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+
+        const sync = try pipeline.syncPopulationCapacity(&frame, &data);
+        try std.testing.expect(sync.grew);
+        try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+        try std.testing.expectEqual(@as(usize, 3), data.populationRowCounts().population());
+        try std.testing.expectEqual(collision_indices, pipeline.scope.collision_indices.capacity);
+        try std.testing.expectEqual(@as(usize, 80), pipeline.plane_entry.reserved_items);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.pathfinding.goals.limit);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.steering.agents_reserved);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.steering.intents_reserved);
+        try std.testing.expectEqual(@as(usize, 0), pipeline.perception_max_events_per_step);
+        try std.testing.expectEqual(@as(usize, 0), pipeline.affect_max_events_per_step);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+        try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+        try std.testing.expectEqual(ai_halo, pipeline.scope.ai_population_indices.capacity);
+        try std.testing.expectEqual(ai_cognition, pipeline.scope.ai_cognition_indices.capacity);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.scope.pack_rows_reserved);
+        try std.testing.expect(pipeline.scope.pack_stamp.capacity >= 320);
+        try std.testing.expect(pipeline.scope.pack_stamp.capacity > pack_stamp);
+        const pack_stamp_synced = pipeline.scope.pack_stamp.capacity;
+        const pack_rows_synced = pipeline.scope.pack_rows_reserved;
+        const pack_scratch_synced = pipeline.pack_scratch_capacity;
+        const ai_rows_synced = pipeline.scope.ai_rows_reserved;
+        try expectFailingSyncUpdate(&pipeline, &frame, &data, &world, &threads, &player);
+        try std.testing.expectEqual(pack_stamp_synced, pipeline.scope.pack_stamp.capacity);
+        try std.testing.expectEqual(pack_rows_synced, pipeline.scope.pack_rows_reserved);
+        try std.testing.expectEqual(pack_scratch_synced, pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(ai_rows_synced, pipeline.scope.ai_rows_reserved);
+        try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+        try std.testing.expectEqual(ai_halo, pipeline.scope.ai_population_indices.capacity);
+        try std.testing.expectEqual(ai_cognition, pipeline.scope.ai_cognition_indices.capacity);
+    }
+
+    // Affect, same body cap, no OOM leg.
+    {
+        var world = try minimalSyncWorld();
+        defer world.deinit();
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        var player = try Player.spawn(&data);
+        for (0..2) |index| {
+            const entity = try data.createEntity();
+            try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+            try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+            try data.setAiAgent(entity, .{ .active_behavior = .wander });
+            try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+        }
+        var frame = SimulationFrame.init(std.testing.allocator);
+        defer frame.deinit();
+        var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+        defer threads.deinit();
+        var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 800, 450, .{
+            .movement_body_capacity = 80,
+            .pathfinding = sync_test_pathfinding,
+        });
+        defer pipeline.deinit();
+        try pipeline.reserveFrame(&frame);
+        try frame.stimuli.reserve(stimulus_live_capacity, stimulus_live_capacity);
+        try frame.reserveActionIntents(action_intent_live_capacity, action_intent_live_capacity);
+        try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+
+        for (0..200) |_| {
+            const entity = try data.createEntity();
+            try data.setAiAffect(entity, .{});
+        }
+        const think_keys = pipeline.scope.think_keys.capacity;
+        const ai_halo = pipeline.scope.ai_population_indices.capacity;
+        const ai_cognition = pipeline.scope.ai_cognition_indices.capacity;
+        const pack_stamp = pipeline.scope.pack_stamp.capacity;
+        const sync = try pipeline.syncPopulationCapacity(&frame, &data);
+        try std.testing.expect(sync.grew);
+        try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+        try std.testing.expectEqual(@as(usize, 3), data.populationRowCounts().population());
+        try std.testing.expectEqual(@as(usize, 0), pipeline.perception_max_events_per_step);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.pathfinding.goals.limit);
+        try std.testing.expectEqual(@as(usize, 2), pipeline.scope.ai_rows_reserved);
+        try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+        try std.testing.expectEqual(ai_halo, pipeline.scope.ai_population_indices.capacity);
+        try std.testing.expectEqual(ai_cognition, pipeline.scope.ai_cognition_indices.capacity);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(@as(usize, 320), pipeline.scope.pack_rows_reserved);
+        try std.testing.expect(pipeline.scope.pack_stamp.capacity >= 320);
+        try std.testing.expect(pipeline.scope.pack_stamp.capacity > pack_stamp);
+        const pack_stamp_synced = pipeline.scope.pack_stamp.capacity;
+        const pack_rows_synced = pipeline.scope.pack_rows_reserved;
+        const pack_scratch_synced = pipeline.pack_scratch_capacity;
+        const ai_rows_synced = pipeline.scope.ai_rows_reserved;
+        try expectFailingSyncUpdate(&pipeline, &frame, &data, &world, &threads, &player);
+        try std.testing.expectEqual(pack_stamp_synced, pipeline.scope.pack_stamp.capacity);
+        try std.testing.expectEqual(pack_rows_synced, pipeline.scope.pack_rows_reserved);
+        try std.testing.expectEqual(pack_scratch_synced, pipeline.pack_scratch_capacity);
+        try std.testing.expectEqual(ai_rows_synced, pipeline.scope.ai_rows_reserved);
+        try std.testing.expectEqual(think_keys, pipeline.scope.think_keys.capacity);
+        try std.testing.expectEqual(ai_halo, pipeline.scope.ai_population_indices.capacity);
+        try std.testing.expectEqual(ai_cognition, pipeline.scope.ai_cognition_indices.capacity);
+    }
+}
+
+const ScratchTotals = struct {
+    index: usize,
+    ai: usize,
+    perception: usize,
+    affect: usize,
+    memory: usize,
+};
+
+fn listBytes(list: anytype) usize {
+    const child = @typeInfo(@TypeOf(list.items)).pointer.child;
+    return list.capacity * @sizeOf(child);
+}
+
+fn malBytes(list: anytype) usize {
+    return @TypeOf(list).capacityInBytes(list.capacity);
+}
+
+fn bitSetBytes(bits: std.bit_set.Dynamic) usize {
+    if (bits.bit_length == 0) return 0;
+    return (@divCeil(bits.bit_length, 64) + 1) * 8;
+}
+
+fn scratchTotals(pipeline: *const SimulationPipeline) ScratchTotals {
+    const index = &pipeline.spatial_index;
+    const memory = &pipeline.ai_memory;
+    var summary: usize = 0;
+    for (memory.summary_levels) |level| summary += bitSetBytes(level);
+    return .{
+        .index = listBytes(index.slot_rows) + listBytes(index.keys) + listBytes(index.staging) + malBytes(index.entries) + listBytes(index.band_cells) + listBytes(index.cells) + listBytes(index.rows) + listBytes(index.chunk_records) + listBytes(index.band_offsets) + listBytes(index.band_tallies),
+        .ai = malBytes(pipeline.ai.rows) + listBytes(pipeline.ai.range_tallies),
+        .perception = malBytes(pipeline.perception.rows) + listBytes(pipeline.perception.range_stats),
+        .affect = malBytes(pipeline.affect.rows) + listBytes(pipeline.affect.range_tallies),
+        .memory = listBytes(memory.think_rows) + listBytes(memory.memory_dense_indices) + listBytes(memory.touched_words) + listBytes(memory.order_tallies) + bitSetBytes(memory.member_words) + summary,
+    };
+}
+
+fn expectScratchStep(
+    pipeline: *SimulationPipeline,
+    frame: *SimulationFrame,
+    data: *DataSystem,
+    world: *WorldSystem,
+    threads: *ThreadSystem,
+    player: *Player,
+    totals: ScratchTotals,
+) !void {
+    const context: SimulationPipelineUpdateContext = .{
+        .data = data,
+        .frame = frame,
+        .world = world,
+        .player = player,
+        .thread_system = threads,
+        .delta_seconds = 0.016,
+        .bounds_width = 800,
+        .bounds_height = 450,
+        .sim_view = fullWorldSimView(world),
+    };
+    frame.beginStep();
+    _ = try pipeline.update(context);
+    try std.testing.expectEqual(totals, scratchTotals(pipeline));
+    try std.testing.expect(!pipeline.ai_memory.scratch_growth_logged);
+
+    frame.beginStep();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    var swap: TestAllocatorSwap = .{};
+    const targets: TestAllocatorSwap.Targets = .{ .pipeline = pipeline, .frame = frame, .data = data, .world = world, .threads = threads };
+    swap.install(targets, .uniform(failing.allocator()));
+    const result = pipeline.update(context);
+    swap.restore(targets);
+    _ = try result;
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expectEqual(totals, scratchTotals(pipeline));
+    try std.testing.expect(!pipeline.ai_memory.scratch_growth_logged);
+}
+
+test "population sync sizes the neighbor index and AI scratch by AI rows and memory scratch by memory rows" {
+    var world = try minimalSyncWorld();
+    defer world.deinit();
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    var player = try Player.spawn(&data);
+    for (0..2) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+        try data.setSteeringAgent(entity, .{ .agent_radius = 4 });
+    }
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+    defer threads.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 800, 450, .{
+        .movement_body_capacity = 80,
+        .pathfinding = sync_test_pathfinding,
+    });
+    defer pipeline.deinit();
+    try pipeline.reserveFrame(&frame);
+    try frame.stimuli.reserve(stimulus_live_capacity, stimulus_live_capacity);
+    try frame.reserveActionIntents(action_intent_live_capacity, action_intent_live_capacity);
+
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.memory_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.pack_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 16), pipeline.ai_memory.reserved_think_rows);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.ai_memory.reserved_memory_rows);
+    try std.testing.expect(!pipeline.ai_memory.scratch_growth_logged);
+    const init_totals = scratchTotals(&pipeline);
+
+    for (0..200) |_| {
+        const entity = try data.createEntity();
+        try data.setAiPerception(entity, .{});
+    }
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.memory_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.pack_scratch_capacity);
+    try std.testing.expectEqual(perception_events_per_observer_max * 320, pipeline.perception_max_events_per_step);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.ai_memory.reserved_memory_rows);
+    try std.testing.expectEqual(@as(usize, 16), pipeline.ai_memory.reserved_think_rows);
+    try std.testing.expectEqual(init_totals, scratchTotals(&pipeline));
+    try expectScratchStep(&pipeline, &frame, &data, &world, &threads, &player, init_totals);
+
+    for (0..40) |_| {
+        const entity = try data.createEntity();
+        try data.setAiMemory(entity, .{});
+    }
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.pack_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.memory_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.ai_memory.reserved_memory_rows);
+    try std.testing.expectEqual(@as(usize, 16), pipeline.ai_memory.reserved_think_rows);
+    const memory_40 = scratchTotals(&pipeline);
+    try std.testing.expectEqual(init_totals.index, memory_40.index);
+    try std.testing.expectEqual(init_totals.ai, memory_40.ai);
+    try std.testing.expectEqual(init_totals.perception, memory_40.perception);
+    try std.testing.expectEqual(init_totals.affect, memory_40.affect);
+    try std.testing.expect(memory_40.memory > init_totals.memory);
+    try expectScratchStep(&pipeline, &frame, &data, &world, &threads, &player, memory_40);
+
+    for (0..160) |_| {
+        const entity = try data.createEntity();
+        try data.setAiMemory(entity, .{});
+    }
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.memory_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.pack_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.ai_memory.reserved_memory_rows);
+    try std.testing.expectEqual(@as(usize, 16), pipeline.ai_memory.reserved_think_rows);
+    const memory_200 = scratchTotals(&pipeline);
+    try std.testing.expectEqual(init_totals.index, memory_200.index);
+    try std.testing.expectEqual(init_totals.ai, memory_200.ai);
+    try std.testing.expectEqual(init_totals.perception, memory_200.perception);
+    try std.testing.expectEqual(init_totals.affect, memory_200.affect);
+    try std.testing.expect(memory_200.memory > memory_40.memory);
+    try expectScratchStep(&pipeline, &frame, &data, &world, &threads, &player, memory_200);
+
+    for (0..150) |_| {
+        const entity = try data.createEntity();
+        try data.setCollisionBounds(entity, .{ .size = .{ .x = 16, .y = 16 } });
+    }
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 256), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.memory_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.ai_memory.reserved_memory_rows);
+    try std.testing.expectEqual(@as(usize, 16), pipeline.ai_memory.reserved_think_rows);
+    try std.testing.expectEqual(memory_200, scratchTotals(&pipeline));
+    try expectScratchStep(&pipeline, &frame, &data, &world, &threads, &player, memory_200);
+
+    for (0..38) |_| {
+        const entity = try data.createEntity();
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+    }
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.memory_scratch_capacity);
+    try std.testing.expectEqual(@as(usize, 256), pipeline.movement_body_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.ai_memory.reserved_think_rows);
+    try std.testing.expectEqual(@as(usize, 320), pipeline.ai_memory.reserved_memory_rows);
+    const ai_totals = scratchTotals(&pipeline);
+    try std.testing.expect(ai_totals.index > memory_200.index);
+    try std.testing.expect(ai_totals.ai > memory_200.ai);
+    try std.testing.expect(ai_totals.perception > memory_200.perception);
+    try std.testing.expect(ai_totals.affect > memory_200.affect);
+    try std.testing.expect(ai_totals.memory >= memory_200.memory);
+    try expectScratchStep(&pipeline, &frame, &data, &world, &threads, &player, ai_totals);
+}
+
+test "population sync that runs out of memory growing a stream capacity keeps the old capacities and the retry grows them" {
+    var world = try minimalSyncWorld();
+    defer world.deinit();
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    for (0..2) |index| {
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{ .position = .{ .x = @floatFromInt(index), .y = 0 } });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+    }
+    var frame = SimulationFrame.init(std.testing.allocator);
+    defer frame.deinit();
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+    defer threads.deinit();
+    var pipeline = try SimulationPipeline.init(std.testing.allocator, &data, 64, 64, .{
+        .movement_body_capacity = 80,
+        .pathfinding = sync_test_pathfinding,
+    });
+    defer pipeline.deinit();
+    try pipeline.reserveFrame(&frame);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+
+    for (0..10) |_| {
+        const entity = try data.createEntity();
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+    }
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    var swap: TestAllocatorSwap = .{};
+    const targets: TestAllocatorSwap.Targets = .{ .pipeline = &pipeline, .frame = &frame, .data = &data, .world = &world, .threads = &threads };
+    swap.install(targets, .uniform(failing.allocator()));
+    const failed = pipeline.syncPopulationCapacity(&frame, &data);
+    swap.restore(targets);
+    try std.testing.expectError(error.OutOfMemory, failed);
+    try std.testing.expectEqual(@as(usize, 2), pipeline.navigation_intent_capacity);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
+
+    _ = try pipeline.syncPopulationCapacity(&frame, &data);
+    try std.testing.expectEqual(@as(usize, 48), pipeline.navigation_intent_capacity);
+    try std.testing.expect(frame.navigation_intents.values.capacity >= 48);
+    try std.testing.expectEqual(@as(usize, 0), pipeline.steering_stream_capacity);
+    try std.testing.expectEqual(@as(usize, 80), pipeline.movement_body_capacity);
 }
 
 test "a population growth that fails after the collision reserve restores the declared pair bound" {
@@ -7108,7 +8688,7 @@ test "a collider sync that runs out of memory keeps its change and the next step
     // A static created over the one cell; its collider sync runs out of memory.
     frame.beginStep();
     try writeStructuralCommands(&frame, &.{responderTemplate(0, .static)});
-    try pipeline.reserveStaticColliders(&frame, &data);
+    try pipeline.reserveStaticColliders(&data, frame.structural_commands.mergedItems().len);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
     pipeline.static_colliders.allocator = failing.allocator();
     const failed = commitSeamInline(&pipeline, &frame, &data, &world);
@@ -7154,10 +8734,9 @@ test "a population growth seam that runs out of memory still runs the steering r
     try std.testing.expectEqual(@as(usize, 4), fixture.pipeline.movement_body_capacity);
     try std.testing.expectApproxEqAbs(@as(f32, 0), try lateralSteeringOnce(&fixture.pipeline, frame, &fixture.data, scene.agent, scene.goal), 0.001);
 
-    // The commit moves the box beside the agent and destroys the bystander, swap-removing
-    // the agent into the bystander's row; two creates then push the population past the
-    // reserve, the first refilling the agent's old row. The growth seam's first reserve
-    // fails.
+    // The commit moves the box beside the agent and destroys the bystander. The bystander
+    // is at rest, so the removal swaps the tail, not the prefix agent. Two creates then
+    // push the population past the reserve. The growth seam's first reserve fails.
     const far = math.Vec2{ .x = 640, .y = 640 };
     const create: StructuralCommand = .{ .create_entity = .{
         .movement_body = .{ .position = far, .previous_position = far, .velocity = .{}, .speed = 0 },
@@ -7172,10 +8751,10 @@ test "a population growth seam that runs out of memory still runs the steering r
     fixture.pipeline.scope.allocator = scope_allocator;
     try std.testing.expectError(error.OutOfMemory, result);
     try std.testing.expectEqual(@as(usize, 5), fixture.data.movementBodySliceConst().entities.len);
-    try std.testing.expect(fixture.data.movementBodyDenseIndex(scene.agent).? != agent_row);
+    try std.testing.expectEqual(agent_row, fixture.data.movementBodyDenseIndex(scene.agent).?);
 
-    // The synced collider rows push the agent away from the moved box (+y), and the
-    // selected start reads the agent's own renumbered row, not the create now in its old one.
+    // The synced collider rows push the agent away from the moved box (+y). The
+    // agent row stayed put, so the selected start reads that row.
     try std.testing.expect(try lateralSteeringOnce(&fixture.pipeline, frame, &fixture.data, scene.agent, scene.goal) > 0.05);
     try expectSteeringSeesOwnPosition(&fixture.pipeline, &fixture.data, scene.agent);
 }
@@ -7348,6 +8927,8 @@ test "a nav-mark reserve OOM before plane traversal leaves world and nav intact 
     var fixture: NavSeamFixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
+    // The plane entry is the collision box. A visual alone is not an entry.
+    try fixture.data.setCollisionBounds(fixture.player.entity, .{ .size = .{ .x = 32, .y = 32 } });
     // A hole at (6,3); the player then stands over it.
     try fixture.update(.hole);
     try fixture.seam();
@@ -7418,6 +8999,7 @@ test "a plane traversal past a failed population seam reserves its nav record fr
             const npc = try fixture.data.createEntity();
             try fixture.data.setMovementBody(npc, .{});
             try fixture.data.setPrimitiveVisual(npc, growth_npc_visual);
+            try fixture.data.setCollisionBounds(npc, .{ .offset = .{}, .size = .{ .x = 32, .y = 32 } });
             try fixture.data.setAiAgent(npc, .{ .active_behavior = .wander, .gain_pursue = 0 });
             try fixture.data.setWorldLevel(npc, 0);
             try fixture.data.setSimulationTier(npc, .locomotion);
@@ -7458,7 +9040,7 @@ test "a plane traversal past a failed population seam reserves its nav record fr
         .sim_view = fullWorldSimView(&fixture.world),
     });
     try fixture.pipeline.stagePlaneTraversal(&step);
-    // The gather's windows were short of the AI rows too: grown on main, then dispatched.
+    // The gather's windows were short of the movement rows too: grown on main, then dispatched.
     try std.testing.expect(fixture.pipeline.plane_entry.windows_growth_logged);
     try std.testing.expect(fixture.pipeline.plane_entry.reserved_items >= npc_count);
     try std.testing.expectEqual(npc_count, fixture.frame.events.stats.world_tile_changed);
@@ -7497,7 +9079,7 @@ test "a collider-sync OOM in a dig step still applies the dig the next step" {
     try fixture.update(.hole);
     try writeStructuralCommands(&fixture.frame, &.{responderTemplate(1, .static)});
     // The seam's collider reserve holds; the sync after the commit runs out of memory.
-    try fixture.pipeline.reserveStaticColliders(&fixture.frame, &fixture.data);
+    try fixture.pipeline.reserveStaticColliders(&fixture.data, fixture.frame.structural_commands.mergedItems().len);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
     fixture.pipeline.static_colliders.allocator = failing.allocator();
     const failed = fixture.seam();
@@ -7525,7 +9107,7 @@ test "a static nav-mark reserve OOM commits nothing and the retried commit reach
     const nav_allocator = fixture.pipeline.pathfinding.allocator;
     var failing = std.testing.FailingAllocator.init(nav_allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
     fixture.pipeline.pathfinding.allocator = failing.allocator();
-    const failed = fixture.pipeline.reserveStaticColliders(&fixture.frame, &fixture.data);
+    const failed = fixture.pipeline.reserveStaticColliders(&fixture.data, fixture.frame.structural_commands.mergedItems().len);
     fixture.pipeline.pathfinding.allocator = nav_allocator;
     try std.testing.expectError(error.OutOfMemory, failed);
     // Nothing committed: no entity, no row, and nav unchanged.
@@ -7704,7 +9286,7 @@ test "a static committed at the seam pushes steering agents on the next step" {
     frame.beginStep();
     const beside = math.Vec2{ .x = agent_position.x + 8, .y = agent_position.y - 32 };
     try writeStructuralCommands(&frame, &.{.{ .set_movement_body = .{ .entity = box, .body = .{ .position = beside, .previous_position = beside, .velocity = .{}, .speed = 0 } } }});
-    try pipeline.reserveStaticColliders(&frame, &data);
+    try pipeline.reserveStaticColliders(&data, frame.structural_commands.mergedItems().len);
     _ = try frame.applyStructuralCommands(&data);
     pipeline.captureStaticColliderChanges(&frame);
     try std.testing.expectApproxEqAbs(@as(f32, 0), try steeringStageLateralForTest(&pipeline, context, agent), 0.001);
@@ -7741,7 +9323,7 @@ test "a static move installs its collider's moved row at a new revision, and a s
     frame.beginStep();
     const moved = math.Vec2{ .x = 500, .y = 500 };
     try writeStructuralCommands(&frame, &.{.{ .set_movement_body = .{ .entity = box, .body = .{ .position = moved, .previous_position = moved, .velocity = .{}, .speed = 0 } } }});
-    try pipeline.reserveStaticColliders(&frame, &data);
+    try pipeline.reserveStaticColliders(&data, frame.structural_commands.mergedItems().len);
     _ = try frame.applyStructuralCommands(&data);
     pipeline.captureStaticColliderChanges(&frame);
     try pipeline.syncStaticColliders(&frame, &data, &serial_threads);
@@ -7762,7 +9344,7 @@ test "a static move installs its collider's moved row at a new revision, and a s
 
     // A seam with no static change installs nothing.
     frame.beginStep();
-    try pipeline.reserveStaticColliders(&frame, &data);
+    try pipeline.reserveStaticColliders(&data, frame.structural_commands.mergedItems().len);
     _ = try frame.applyStructuralCommands(&data);
     pipeline.captureStaticColliderChanges(&frame);
     try pipeline.syncStaticColliders(&frame, &data, &serial_threads);
@@ -8003,20 +9585,42 @@ fn storedTriggerStepContext(data: *DataSystem, frame: *SimulationFrame, world: *
     };
 }
 
-test "a structural burst over its own event share fails the same whether other producers are idle or saturated" {
-    // 20 creates x 4 events = 80 > 79: rejected at the structural boundary in both cases,
-    // never admitted by borrowing idle perception/affect/action shares.
-    const over_idle = try commitStructuralBurst(20, false);
-    const over_saturated = try commitStructuralBurst(20, true);
-    try std.testing.expect(over_idle.failed);
-    try std.testing.expectEqual(over_idle, over_saturated);
-
+test "a structural burst over its own event share defers the tail the same for idle and saturated producers" {
     // 19 creates x 4 events = 76 <= 79 commits in both cases.
-    const within_idle = try commitStructuralBurst(19, false);
-    const within_saturated = try commitStructuralBurst(19, true);
-    try std.testing.expect(!within_idle.failed);
-    try std.testing.expectEqual(@as(usize, 21), within_idle.bodies);
+    const within_idle = try commitStructuralBurst(19, false, 0);
+    const within_saturated = try commitStructuralBurst(19, true, 0);
     try std.testing.expectEqual(within_idle, within_saturated);
+    try std.testing.expectEqual(@as(usize, 21), within_idle.bodies);
+    try std.testing.expectEqual(@as(usize, 76), within_idle.structural_events);
+    try std.testing.expectEqual(@as(usize, 0), within_idle.deferred);
+
+    // 20 creates x 4 events = 80 > 79: 19 commit, the 20th stays for the next step.
+    // Idle and saturated match, and so do 0 and 2 workers.
+    const over_idle = try commitStructuralBurst(20, false, 0);
+    const over_saturated = try commitStructuralBurst(20, true, 0);
+    const over_idle_workers = try commitStructuralBurst(20, false, 2);
+    const over_saturated_workers = try commitStructuralBurst(20, true, 2);
+    try std.testing.expectEqual(over_idle, over_saturated);
+    try std.testing.expectEqual(over_idle, over_idle_workers);
+    try std.testing.expectEqual(over_idle, over_saturated_workers);
+    try std.testing.expectEqual(@as(usize, 21), over_idle.bodies);
+    try std.testing.expectEqual(@as(usize, 76), over_idle.structural_events);
+    try std.testing.expectEqual(@as(usize, 1), over_idle.deferred);
+    try std.testing.expectEqual(@as(f32, 1216), over_idle.deferred_x);
+    try std.testing.expectEqual(@as(usize, 22), over_idle.resumed_bodies);
+    try std.testing.expectEqual(@as(usize, 4), over_idle.resumed_events);
+    try std.testing.expectEqual(@as(usize, 0), over_idle.resumed_deferred);
+}
+
+test "an over-share static create reserves the applied prefix and defers the tail" {
+    const idle = try commitOverShareStatic(0);
+    const workers = try commitOverShareStatic(2);
+    try std.testing.expectEqual(idle, workers);
+    try std.testing.expectEqual(@as(usize, pipeline_structural_event_share / 4), idle.bodies);
+    try std.testing.expectEqual(@as(usize, 1), idle.nav_region_invalidated);
+    try std.testing.expect(idle.applied_blocked);
+    try std.testing.expect(idle.tail_absent);
+    try std.testing.expectEqual(@as(f32, 64), idle.deferred_x);
 }
 
 test "a destructible destroy commits through structuralCommitBudget with zero caller structural headroom" {
@@ -8074,16 +9678,23 @@ test "a full-template create costs max_structural_events_per_create events" {
         .ai_affect = .{},
         .destructible = .{},
     } }});
-    // Exactly the per-create share: one more event would not fit.
+    // One event under the per-create share defers the create. The next commit takes it.
     const share = structuralEventHeadroom(1, 0);
-    try std.testing.expectError(error.EventCapacityExceeded, frame.applyStructuralCommandsBudgeted(&data, .{ .structural_event_share = share - 1 }));
+    try std.testing.expectEqual(max_structural_events_per_create, share);
+    _ = try frame.applyStructuralCommandsBudgeted(&data, .{ .structural_event_share = share - 1 });
+    try std.testing.expectEqual(@as(usize, 0), frame.events.mergedItems().len);
+    try std.testing.expectEqual(@as(usize, 0), data.movementBodySliceConst().entities.len);
+    try std.testing.expectEqual(@as(usize, 1), frame.deferredStructuralItems().len);
     _ = try frame.applyStructuralCommandsBudgeted(&data, .{ .structural_event_share = share });
     try std.testing.expectEqual(share, frame.events.mergedItems().len);
+    try std.testing.expectEqual(@as(usize, 0), frame.deferredStructuralItems().len);
 }
 
-test "the think-set stage reads the built index and writes the think set every cognition stage reads" {
+test "the think-set stage reads the halo and writes the think set every cognition stage reads" {
     const order = stageContract(.ai_cognition_order);
-    try std.testing.expect(order.reads.contains(.spatial_index));
+    try std.testing.expect(!order.reads.contains(.spatial_index));
+    try std.testing.expect(!order.writes.contains(.spatial_index));
+    try std.testing.expect(order.reads.contains(.ai_population_indices));
     try std.testing.expect(order.writes.contains(.ai_cognition_indices));
     try std.testing.expect(!stageContract(.scope_advance_and_ai_gather).writes.contains(.ai_cognition_indices));
     const order_at = std.mem.indexOfScalar(StageId, &stage_order, .ai_cognition_order).?;
@@ -8105,9 +9716,10 @@ test "the think set reaches AI in the index's cell-major order, not AI index ord
         agent.* = try data.createEntity();
         try data.setMovementBody(agent.*, .{ .position = position, .previous_position = position, .velocity = .{}, .speed = 0 });
         try data.setAiAgent(agent.*, .{ .active_behavior = .wander, .gain_pursue = 0 });
+        try data.setSimulationMetadata(agent.*, .{ .always_active = true });
     }
 
-    // A struct-literal world: no cognition region, so every agent thinks.
+    // always_active so this step's cadence includes every agent.
     var world = WorldSystem{ .allocator = std.testing.allocator, .width = 64, .height = 64, .tile_size = 32, .chunk_size_tiles = 16 };
     defer world.deinit();
     var frame = SimulationFrame.init(std.testing.allocator);
@@ -8135,7 +9747,10 @@ test "the think set reaches AI in the index's cell-major order, not AI index ord
         .sim_view = fullWorldSimView(&world),
     });
     try std.testing.expectEqual(@as(usize, 3), pipeline.ai.rows.len);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, pipeline.scope.ai_cognition_indices.items);
+    const span = pipeline.scope.ai_cognition_indices.items;
+    const rows = data.aiAgentSliceConst().entities;
+    try std.testing.expectEqual(@as(usize, 3), span.len);
+    for (span, [_]usize{ 1, 2, 0 }) |ai_row, agent| try std.testing.expect(rows[ai_row].eql(agents[agent]));
     const intents = frame.navigation_intents.mergedItems();
     try std.testing.expectEqual(@as(usize, 3), intents.len);
     for (intents, [_]usize{ 1, 2, 0 }) |intent, agent| try std.testing.expect(intent.entity.eql(agents[agent]));

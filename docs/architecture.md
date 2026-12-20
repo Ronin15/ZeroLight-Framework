@@ -3,14 +3,14 @@
 The project is organized for SDL_GPU-first 2D game work: thin executable
 timing, app coordination under `src/app/`, GPU work under `src/render/`, and
 game-specific behavior under `src/game/`. This doc describes how the engine is
-built; the rules it follows live in `.grok/rules/`.
+built; the rules it follows live in `.cursor/rules/`.
 
 ## Target Model
 
 The engine core serves a fully simulated game of many worlds that keeps
 growing; the demo state is a harness that exercises this model, not the model.
 Designs start here, then read the live structure below (rules:
-`.grok/rules/engine-design.md` § Target scale and § Cost model).
+`.cursor/rules/engine-design.mdc` § Target scale and § Cost model).
 
 - **Fully simulated:** everything that exists keeps advancing, in every
   world; distance from the observer (the camera focus, or a player when a
@@ -81,7 +81,7 @@ Designs start here, then read the live structure below (rules:
   each public method defined in a sibling file is a declaration alias on the
   type (`pub const setDenseTile = world_edit.setDenseTile;`) with its `///` doc
   on the definition, so method syntax resolves straight to it with no forwarder
-  frame in any mode (`.grok/rules/zig-style.md`). `world/`, `data_system/`,
+  frame in any mode (`.cursor/rules/zig-style.mdc`). `world/`, `data_system/`,
   and `pathfinding/` use it; in `pathfinding/`, `Connectivity`'s home file is
   `connectivity.zig`.
 - `src/game/world/` holds `WorldSystem`'s state-local world/tile data, with no
@@ -104,15 +104,15 @@ Designs start here, then read the live structure below (rules:
     directory over a pool of tile blocks, and per level a `LevelTerrain`
     (growable band list and cached floor layer, a composed movement-blocked
     directory over a pool of bit blocks, per-chunk link-endpoint heads and
-    counts, and per-chunk sparse-tile chain heads), directories sized at level
+    counts, and a per-chunk sparse-tile run), directories sized at level
     create. Its `ChunkGeometry` (u32 sides, u16 chunk edge, shift-based
     `chunkOf`/`localOf`) is the one chunk tiling terrain, nav, and static
     colliders share.
   - `gpu_tiles.zig`: the mirror of the renderer-owned GPU tile store: the
     store's non-owning id, the resident window, each resident layer's toroidal
     directory and chain link, and the directory and block allocator it plans
-    and commits each frame, uploading changed chunks found through layer flags
-    and block change marks; reset when the renderer retires the store.
+    and commits each frame. A resident in-window edit records its chunk, and
+    the plan walks that list. Reset when the renderer retires the store.
   - `interest.zig`: durable **interest/affordance markers** (Slice 41).
     Markers are world-authored POIs with fixed inline slot capacity
     (allocation-free by construction) — not `DataSystem` components and not
@@ -136,29 +136,30 @@ Designs start here, then read the live structure below (rules:
 - `src/game/simulation.zig` owns transient fixed-step streams, deterministic
   range-output collection, and deferred structural command buffers.
 - `src/game/simulation_pipeline.zig` owns state-local fixed-step processor
-  orchestration, reusable gameplay systems, and full-active scope stats;
+  orchestration, reusable gameplay systems, and scope stats;
   its test-only scenario fixtures are private in that file.
 - `src/game/simulation_scope.zig` defines simulation tiers, active-region
-  scaffolding, per-entity scope metadata types, stagger/halo constants, and scope
+  scaffolding, per-entity scope metadata types, band and residue constants, and scope
   counters.
 - `src/game/systems/simulation_scope.zig` owns `SimulationScopeSystem`, the
-  backbone scope processor: tier/halo/stagger gathers and the auto tier wake/sleep
-  policy (entity chunk columns are derived by the dedicated late `chunk_derive`
-  stage after positions settle, not in the scope pass).
+  backbone scope processor: band gathers and the tier policy (entity chunk
+  columns are derived by the dedicated late `chunk_derive` stage after
+  positions settle, not in the scope pass).
 - `src/game/player.zig` keeps player-specific input and facing behavior while
   storing persistent player data in `DataSystem`.
-- `src/game/systems/movement.zig` integrates movement-body SoA columns through
-  serial or threaded SIMD-aware ranges (world x/y only; discrete vertical plane
-  is `position_z` / `world_level`, not continuous z motion) and applies the
-  step's AI movement intents as a threaded stage.
+- `src/game/systems/movement.zig` integrates the advancing prefix of the
+  movement-body columns through serial or threaded SIMD-aware ranges (world
+  x/y only; discrete vertical plane is `position_z` / `world_level`, not
+  continuous z motion) and applies the step's AI movement intents as a
+  threaded stage. Rows at rest are the suffix and are not items of that pass.
 - `src/game/systems/world_gate.zig` clamps settled bodies to world bounds and
-  gates them off solid tiles as threaded lane batches over the movement rows,
+  gates them off solid tiles as threaded lane batches over the advancing prefix,
   then the player row on the main thread. The body box is the collision bounds,
   mirrored into movement-row columns (offset, size, `has_collision_bounds`,
   `has_ai_agent`) that only `DataSystem` writes at the commit seam; a player
   without bounds is neither clamped nor gated.
 - `src/game/systems/plane_entry.zig` owns `PlaneEntrySystem`, plane traversal's
-  threaded per-agent cell-entry gather and classification.
+  threaded movement-row cell-entry gather. The center is the collision box.
 - `src/game/systems/static_colliders.zig` owns `StaticColliderSystem`, the shared
   static-collider rows nav, steering, and collision read through `ColliderView`.
 - `src/game/systems/chunk_list_map.zig` holds `ChunkDirectory` (per-level chunk
@@ -256,7 +257,7 @@ Designs start here, then read the live structure below (rules:
   live under the same traversal-safe asset root.
 - `src/core/math.zig` and `src/core/simd.zig` contain small shared math and portable SIMD helpers.
 - `src/core/sort.zig` holds `pdq` and `insertion`, std's sorts with
-  whole-element swaps; production sorts use them (`.grok/rules/zig-style.md`
+  whole-element swaps; production sorts use them (`.cursor/rules/zig-style.mdc`
   § Style).
 - `src/core/rng.zig` provides a deterministic, stateless, seeded per-entity RNG
   facility (`mix64`/`uniformF32`/`unitVec2`) for reproducible
@@ -299,7 +300,7 @@ pacing, and clears that policy after a later frame is submitted. Occluded or
 unfocused visible windows keep rendering but apply a 60Hz cap to avoid
 background render runaway.
 Frame pacing policy is explicit and situational
-(`.grok/rules/memory-performance.md`).
+(`.cursor/rules/memory-performance.mdc`).
 
 Each submitted frame computes presentation from the acquired SDL_GPU swapchain
 texture size and current SDL window size. World and logical UI draws are
@@ -307,7 +308,7 @@ transformed through that presentation into drawable pixels, then clipped to the
 logical viewport; drawable overlays use raw swapchain pixels. Swapchain
 presentation state lives in the SDL_GPU renderer path, world render state in
 `WorldSystem`'s render path, and debug UI state in the debug overlay and
-render-service path (`.grok/rules/render.md`).
+render-service path (`.cursor/rules/render.mdc`).
 
 ## Coordination Boundaries
 
@@ -318,7 +319,7 @@ state-owned dynamic render prep, then both streams are merged by world z before
 commands reach `SpriteBatch`. Window, GPU device, swapchain, shader, texture,
 text, and frame submission code lives under `src/render/` and `src/app/`;
 ownership wrappers may centralize cleanup at the owning site
-(`.grok/rules/engine-design.md`, `.grok/rules/zig-style.md`).
+(`.cursor/rules/engine-design.mdc`, `.cursor/rules/zig-style.mdc`).
 
 `Renderer` preserves strict ordered submission while delegating sprite-specific
 CPU prep to `SpriteBatch`. SDL_GPU command-buffer acquisition, swapchain
@@ -350,7 +351,9 @@ depth, or world count. `WorldSystem.syncDenseTileStore` (`world/render.zig`;
 mirror: `world/gpu_tiles.zig`) runs once per frame in render prep before
 swapchain acquisition: a level entering the window uploads its window directory and
 mixed blocks, a pan across a chunk boundary uploads the entering chunks, a dig
-uploads one element, and everything goes in the frame's one batched copy pass.
+uploads that chunk's word or its block when the uploaded form differs, and everything goes in the frame's one
+batched copy pass. The value fill is a stage over that upload's elements; the
+tuner keeps it inline. Main commits the spans and adopts the buffer.
 Store uploads always use `cycle=false`; vertex ring buffers alone use
 `cycle=true` on the final upload. The world holds only a generational
 `TileDataId` and claims the store each sync (`Renderer.claimTileStore`);
@@ -360,13 +363,16 @@ frame with no teardown call and no device drain (sweep O(store-slot high
 water), derived). A world whose claim fails re-uploads its window into a new
 store, O(resident layers × window chunks), derived.
 Multi-level compositing requires back-to-front dense-layer depth order at
-submit and in `mergeDrawList`. Sparse tiles draw from a per-window list the
-window update builds from the window's levels and chunks, ordered by (depth,
-cell, tile id): memory O(V), rebuild O(window levels × window chunks + V log V)
-for the V tiles in the window, independent of the world's sparse count.
-Dynamic entities collect from movement-body dense rows (Slice 24B): scope
-columns and `renderCollectIndicesForMovement` align on `movement_index`; render
-visibility is camera chunk + AABB only (simulation tier does not gate draw).
+submit and in `mergeDrawList`. Sparse tiles draw from a per-window list ordered
+by (depth, cell, tile id). An unchanged view patches the queued chunks into
+that list; a view change recounts and sorts. Memory is O(V) for the V tiles in
+the window, and a recount is O(window levels × window chunks + V log V),
+independent of the world's sparse count.
+Dynamic entities collect from each visible chunk's drawable run. Appearance is
+on that run. When the player's level is outside the render window, collect
+emits that row at its `drawable_slot` and does not walk the chunk. Render
+visibility is the camera chunk window plus AABB; simulation tier does not gate
+collect.
 Dense floor submit buckets the resident layer set into a small number of
 composite draws (`partitionDenseCompositeBuckets`, cut only at true
 depth-interleave points where a dynamic entity, particle, or sparse tile
@@ -390,9 +396,8 @@ comes only from the fixed-step camera (`GameDemoState.simViewRect()` passed as
 render visibility window, which follows the interpolated render camera and so
 depends on frame pacing. Scope pin metadata
 may keep an entity in a higher sim band off-camera without bypassing render
-visibility (`.grok/rules/simulation.md`). Open scaling gaps (collect scan cost, dense-floor layer quads,
-movement contiguous-path vs dormant rows, per-entity depth alignment, component
-mask headroom) are consolidated under **Scaling Gaps And Hardening Frontier** in
+visibility (`.cursor/rules/simulation.mdc`). Measured pressure points that still
+await a benchmark are in
 [`docs/roadmap/scaling-gaps.md`](roadmap/scaling-gaps.md).
 
 Game code submits sprites and rectangles through `Renderer` using prepared
@@ -465,7 +470,7 @@ renderer, asset, audio, text, state, pause, input, and thread-system services.
 Logging uses the scoped categories in `src/core/logging.zig`, with the default
 log level chosen from build options; diagnostics cover startup, configuration,
 fallback, lifecycle, and failure context, and hot paths stay quiet
-(`.grok/rules/zig-style.md`).
+(`.cursor/rules/zig-style.mdc`).
 
 ## Thread System
 
@@ -504,7 +509,7 @@ caller (O(1) for the owner, O(workers) for any other thread):
 - any other thread (a participant of a different `ThreadSystem` included)
   panics in every build mode before touching shared or tuner state. Slice
   51's lane thread is foreign, so lane jobs run serial code paths
-  (`.grok/rules/threading.md`).
+  (`.cursor/rules/threading.mdc`).
 
 Workers name themselves `zl-worker-<index>` after their startup permit
 (Darwin can name only the calling thread); the main thread is never renamed,
@@ -512,7 +517,7 @@ since on Linux that renames the process.
 
 Shared batch state is three blocks, each one `std.atomic.cache_line` (128 B on
 x86_64 and aarch64; comptime asserts pin the layout, 384 B per system;
-`.grok/rules/threading.md`): the descriptor (written only by main: `io`,
+`.cursor/rules/threading.mdc`): the descriptor (written only by main: `io`,
 `accepting_work`, the published batch), the claim (`next_range` alone), and
 the completion state (`pending`, `worker_ranges`, the `done` event). Wake
 words (`WakeWord`) are one cache line each, written only by main and built at
@@ -559,7 +564,7 @@ Adaptive work tuning is a batch tuner: `AdaptiveWorkTuner` decides inline or
 threaded, and for a threaded stage tunes one value, the batch count; workers
 follow the batches (at most one per batch beyond main, up to the stage's worker
 cap) and are never tuned on their own. A stage hands its tuner its items and
-sets neither (`.grok/rules/threading.md`).
+sets neither (`.cursor/rules/threading.mdc`).
 
 - Learning: a fresh tuner runs inline and records the baseline. A window median
   below the gate settles inline; at or above it the tuner probes a threaded
@@ -636,7 +641,7 @@ sets neither (`.grok/rules/threading.md`).
   unchanged. Main waiting on workers never demotes a stage.
 - No timer re-probe: a settled stage re-tunes only on evidence (a sustained
   item-count shift, a sustained 5% throughput departure while holding), never on
-  elapsed windows (`.grok/rules/threading.md`).
+  elapsed windows (`.cursor/rules/threading.mdc`).
 - One-off first selection: a tuner built with `first_selection = .full_pool`
   (`rebuild_tuner_config`: a world-create or static-collider rebuild whose first
   batch is too large for main) keeps that full-pool shape for the whole opening
@@ -649,7 +654,7 @@ sets neither (`.grok/rules/threading.md`).
   too rarely to settle), the shrink's resize copy and registry rename, and the
   one-off flush set (a shrink's flush, a level rebuild's evictions).
 
-There are no static item-count floors (`.grok/rules/threading.md`); slower
+There are no static item-count floors (`.cursor/rules/threading.mdc`); slower
 hardware or expensive small-N processors train their own shape. The tuner counts
 closed probe windows and demotions for `--details` (`probes=`, `demotes=`) and
 also restores, skipped out-of-band batches (`restore_count`,
@@ -691,12 +696,12 @@ for the batch barrier.
 Every production stage dispatches through a `Dispatch` built on a tuner its
 system owns (`Dispatch.init` or `StageThreads.stage`), scope's `chunk_derive`
 included, so no stage trains on another's batch timings
-(`.grok/rules/threading.md`). No config field carries a tuner, and no stage
+(`.cursor/rules/threading.mdc`). No config field carries a tuner, and no stage
 falls back to `ThreadSystem.adaptive_tuner`: that shared tuner serves only
 generic callers, a `parallelForWithOptions` call that passes none. Batches
 can still force explicit fixed profiles through `items_per_range`,
 `batches_per_participant`, `max_worker_threads`, and `adaptive = false`: the one
-sanctioned test and bench seam (`.grok/rules/tests-benchmarks.md`).
+sanctioned test and bench seam (`.cursor/rules/tests-benchmarks.mdc`).
 `batches_per_participant` shapes each dispatch from its real item count through
 the tuner's own pool sizing (`poolItemsPerRange`; `fixedBatchesItemsPerRange` is
 the one resolver the bench reads); an explicit `items_per_range` wins, and either
@@ -722,7 +727,7 @@ pass's sample (the group field's stall rounds), and rare one-off passes of one
 job share one tuner set. A stage
 that preselects a profile passes it with its own tuner, so inline samples still
 train that stage, and diagnostics report inline stages as `inline`
-(`.grok/rules/threading.md`).
+(`.cursor/rules/threading.mdc`).
 
 `thread_system.zig` holds the one copy of the stage pattern: `StageControls`
 (`items_per_range`, `batches_per_participant`, `max_worker_threads`, `adaptive`; every stage takes a per-stage
@@ -765,7 +770,7 @@ bench output (`--details`).
 
 ## Gameplay Data
 
-Hot-column order follows `.grok/rules/memory-performance.md` § Data-oriented design.
+Hot-column order follows `.cursor/rules/memory-performance.mdc` § Data-oriented design.
 
 ### Component stores
 
@@ -790,7 +795,7 @@ columns. Component masks decide whether an entity belongs to a system; hot
 processors iterate the SoA columns.
 
 A new per-entity concept follows the component-store pattern
-(`.grok/rules/simulation.md`); `PerceptionStore` in
+(`.cursor/rules/simulation.mdc`); `PerceptionStore` in
 `data_system/perception.zig` is the compact example. Each piece lives in
 `data_system/`:
 
@@ -813,9 +818,8 @@ A store appends one row at a time through a private `ensureCapacityForOne`
 (reserve one, then `appendAssumeCapacity`), never reserving `n` and then
 `append`. A store whose ranges thread or run SIMD reserves
 `data_system.hotStoreCapacity(n)` (`n` rounded up to
-`movement_range_alignment_items`); `systems/affect.zig`, `particle.zig`,
-`collision.zig`, `perception.zig`, `ai_memory.zig`, and
-`collision_response.zig` hold file-local copies for their scratch rows. A hot
+`movement_range_alignment_items`). Scratch rows call that helper; there is
+no second alignment copy. A hot
 gather loop captures `var row_slice = rows.slice()` once and appends with
 `addOneAssumeCapacity`, then `row_slice.len = rows.len` and
 `row_slice.set(rows.len - 1, row)`, so the slice stays valid without
@@ -850,13 +854,13 @@ composed movement-blocked bits per chunk
 (OPEN, BLOCKED, or a bit block), so `levelBlocksMovement` is O(1) and a write
 recomposes only its own cell. Level links are append-only and indexed per
 endpoint chunk (per-chunk heads and counts), so `levelChunkLinkEndpoints` (and
-`rampLinkOtherLevel` on it) walks one chunk's endpoints. Sparse tiles chain per
-chunk both ways, so an add or remove is O(1) and a chunk's sparse tiles are one
-walk. A dig or fall carve reserves its growth with
+`rampLinkOtherLevel` on it) walks one chunk's endpoints. Each chunk owns its sparse rows in one list. An add appends when the run has
+spare room and otherwise doubles that chunk only; the last removal frees the
+buffer. The window walk streams that run. A dig or fall carve reserves its growth with
 `reserveDenseCellWrite` (and `reserveLevelLink`) before any mutation, so an OOM
 leaves the step's state intact; a ramp dig also clears its exit cell on the
 level above (`reserveClearCellBlocking`/`clearCellBlocking`: blocking bands to
-the floor tile or empty, blocking sparse tiles unlinked from their chunk's chain,
+the floor tile or empty, blocking sparse tiles removed from their chunk's run,
 O(bands + sparse tiles in the chunk)) and emits its `world_obstacle_changed` with the ramp's
 `world_tile_changed`; a local change costs only the chunks it touches, and
 adding a level costs only its own directories. A dense one-step change (cave-in,
@@ -865,10 +869,11 @@ arrive grouped by chunk (`groupDenseCellWrites` groups a batch given in any orde
 in O(1) per write through each level's ordered chunk set, with no sort), storage
 is reserved on the main thread first (`reserveDenseCellWrites`), chunks are written in parallel on the
 `ThreadSystem`, and results merge in a fixed order, so threaded equals serial
-(`.grok/rules/threading.md`). A write marks its block changed and, on a layer
-resident in the GPU tile store, flags the layer for the next
-`syncDenseTileStore`, which uploads each changed window chunk once; edits hold
-no render memory. Dense layers can be added in play. Visibility is the
+(`.cursor/rules/threading.mdc`). A write marks its block changed and, on a
+resident layer, records that chunk for the next `syncDenseTileStore`. The plan
+walks the recorded chunks and uploads each one that differs. Edits hold no
+render memory. Upload kinds are in `docs/rendering-assets-shaders.md`
+(GPU-Driven Tilemap). Dense layers can be added in play. Visibility is the
 cached render chunk window, not per-chunk rows. `WorldSystem` prepares world draw records during
 render, using explicit world-depth bands from `src/game/render_depth.zig`.
 Runtime gameplay construction uses the Engine-owned `ThreadSystem` to build the
@@ -886,14 +891,14 @@ The current gameplay fixed-step pipeline is:
 1. Clear `SimulationFrame` and mark the step active.
 2. Apply main-thread player input and queue fixed-step audio commands.
 3. `SimulationPipeline` runs its comptime-checked `stage_order` (see
-   `.grok/rules/simulation.md` and
+   `.cursor/rules/simulation.mdc` and
    `docs/simulation-tiers-and-pipeline.md` for the full contract):
    at step open: promote prior-step deferred impacts onto the live bus, then
    `dig_world_edit` (author world-tile edits from player digging), then at most
    one player footstep when velocity is non-trivial — all before
    `perception_update` reads `frame.stimuli` → `scope_advance_and_ai_gather` →
    `spatial_index_build` (shared `SpatialIndexSystem`) →
-   `ai_cognition_order` (the think set in the index's cell-major order) →
+   `ai_cognition_order` (the think set; [Tiers and scope](#tiers-and-scope)) →
    `perception_update` (vision/hearing,
    Slice 29) → `ai_memory_update` (Slice 30) → `affect_update` (Slice 31) →
    `ai_decide` → `path_goal_resolve` (the step's goal table) →
@@ -911,7 +916,8 @@ The current gameplay fixed-step pipeline is:
    static nav marks, commit deferred structural commands to `DataSystem` under the
    budgeted all-or-fail commit, capture the step's static changes into the
    collider's dirty list, run `SimulationPipeline.syncPopulationCapacity` (the
-   population growth seam), sync the static colliders (recording their nav marks;
+   population growth seam; its capacities are not one body cap,
+   [Structural Commands](simulation-tiers-and-pipeline.md#structural-commands)), sync the static colliders (recording their nav marks;
    it runs even when the growth seam failed), then the post-commit nav reaction
    `reactToPostCommitNavEvents` (only after a successful growth seam and collider
    sync, else every mark stays for the next step). Steering has no post-commit
@@ -927,44 +933,63 @@ stage order, scope stats, budgets, and processor handoff for one gameplay state
 instance, while `StateStack` remains the dispatch/lifetime owner. Domain
 features are concrete pipeline-owned controllers; the pipeline is a thin
 composer and each controller and system owns its own internals
-(`.grok/rules/simulation.md`).
+(`.cursor/rules/simulation.mdc`).
 
 ### Tiers and scope
 
 Simulation tiers and active scope belong in the same pipeline boundary. Tier and
 chunk metadata are dense SoA columns on the movement-body store
 (`tier`, `chunk_x/y`, `stagger_phase`, `always_active`), in lockstep with the
-movement rows so they exist exactly for simulated entities and the O(N) scope
-passes read/write dense columns rather than scattered slots. The pipeline-owned
+movement rows so they exist exactly for simulated entities and the scope
+passes read and write dense columns rather than scattered slots. The pipeline-owned
 `SimulationScopeSystem` (`src/game/systems/simulation_scope.zig`) is the backbone
-that derives the camera cognition halo from `WorldSystem` and selects which entities
+that derives the bands from the fixed-step view and selects which entities
 enter each stage; entity chunk columns are derived by the dedicated late `chunk_derive`
 stage, ordered after every `movement_positions` writer so tier policy and render prep
 read chunks matching each body's final settled position.
-Processors keep their hot loops and receive a `scope_dense_indices` option
-(null = full-active) instead of learning world/chunk policy. Movement and
-collision gate on tier only (no chunk filter, so off-screen entities keep moving
-and colliding) and short-circuit to full-active in O(1) via incremental
-`tier_counts` when nothing is dormant/kinematic; **cognition thinking** (perception
-observers, memory, affect, AI decide) gates on tier + camera halo + a per-entity
-stagger cadence, while the shared spatial index (and so every neighbor query's
-candidates) is built from the unstaggered cognition halo so off-phase agents
-remain visible; the think set is the indexed rows on this step's phase
-(`ai_cognition_order`); steering inherits think-set scope transitively through the navigation-intent
-stream. Tier wake/sleep changes flow through deferred
-`set_simulation_tier` structural commands at the commit seam, never inside worker
-ranges. Scope bounds active work per step; benches at large counts show how
-each stage scales (`.grok/rules/tests-benchmarks.md`).
+Processors keep their hot loops and receive the row list for that pass
+instead of learning world or chunk policy. Movement integrates the advancing
+prefix, so a row at rest is not an item and distance does not stop a moving
+row (`.cursor/rules/simulation.mdc` § Scope and tiers,
+`.cursor/rules/engine-design.mdc` § Cost model). Collision sweeps
+`dynamic_ids[0..colliding)`: cognition and locomotion are in that prefix,
+and kinematic and `lowest` are not. **Cognition thinking** (perception,
+memory, affect, AI decide) runs the due groups of every band. The shared
+spatial index is every AI row, so a neighbor query still sees an agent that
+is not due this step. Steering inherits the think set through the
+navigation-intent stream. Tier changes flow through deferred
+`set_simulation_tier` structural commands at the commit seam, never inside
+worker ranges. Benches at large counts show how each stage scales
+(`.cursor/rules/tests-benchmarks.mdc`).
 
-The durable tier model is capability-based, not visibility-based:
-`dormant` entities exist but do not enter normal active scope (today every
-row not `always_active` past `kinematic_halo_chunks` of the sim-view region;
-the Target Model keeps `dormant` for inert things), `kinematic`
-entities run movement integration, `locomotion` entities add collision
-detection/response, and `cognition` entities add AI, steering, and path
-requests. Scope then decides which worlds, chunks, chunk halos, or
-staggered/reduced-cadence groups enter those tiered stages for the current
-fixed step.
+`ai_cognition_order` is `mergeThinkSet`, then `packThinkSpan`. The merge
+emits the due groups only: the always-active group, plus each band's
+residues that are due this step. One live run is copied (`copyThinkRun`)
+and does not load a cell prefix. Two or more compare cell prefixes
+(`thinkCellPrefix`) and stay scalar: the next head depends on the last
+compare. A bodiless row is not emitted. `packThinkSpan` rewrites that
+list to `0 .. think_len`. Paired perception and memory rows land at
+`0 .. paired - 1` in both stores; a one-component row follows that prefix
+on its own column. Rows that share a cell stay adjacent, so a cell's
+neighbor queries share one block. Movement, collision, the faction store,
+world level, and drawable runs stay in their own order.
+
+A movement append stores `dense_index % cognition_stagger_n` and leaves the
+phase unsettled. `commitStagger` then overwrites an unsettled AI row: the
+first AI arrival in a `(level, cell)` takes that level's origin, and each
+later arrival takes that cell's next residue. `setSimulationMetadata` keeps
+the stored phase unless the write names one; a named phase settles the row
+and does not take a residue. The level comes from the `world_level` row
+when the entity has one.
+
+The durable tier model is capability-based, not visibility-based
+(`.cursor/rules/simulation.mdc` § Scope and tiers). Distance from the one
+fixed-step `sim_view` assigns `cognition`, `locomotion`, `kinematic`, or
+`lowest`. It does not assign `dormant`. `dormant` is the at-rest suffix.
+Agents are not put there. A world with no view uses `lowest`, not a
+full-active fallback. Every band moves. Cognition and locomotion also
+collide. Each band thinks on its own cadence, and `always_active` thinks
+every step.
 
 ### Affect
 
@@ -978,9 +1003,9 @@ or transient range streams; only notable transitions become low-volume domain
 events (`entity_perceived` / `entity_lost`, `affect_threshold_crossed`, and
 similar). Cross-entity classification (faction/stance), a deterministic
 per-entity RNG facility in `src/core`, and a shared per-frame spatial index are
-shared substrate these stages consume. Because they *think* only for in-halo, on-phase cognition entities, their
-think cost scales with the stagger-filtered set (~N/4), not total entity
-count; the shared index scales with the unstaggered halo.
+shared substrate these stages consume. Think work follows the due rows.
+The index follows the AI population. Neither grows with world extent
+(`.cursor/rules/engine-design.mdc` § Cost model).
 
 **Emotion model (Slice 31 substrate):** `AiAffect` stores independent scalar
 drives (`fear`, `curiosity`, `aggression`, `fatigue`) in `[0, 1]`, each with
@@ -995,7 +1020,7 @@ agent's own `AiAgent.gain_*` personality gains. `AiConfig.affect_slice`
 threads `DataSystem.aiAffectSliceConst()` into `AiSystem`, and
 `stageContract(.ai_decide)` reads `affect_drives` (written one stage earlier
 by `affect_update`, per `stage_order`). Adding a feeling:
-`.grok/rules/simulation.md` § AI and affect (roadmap
+`.cursor/rules/simulation.mdc` § AI and affect (roadmap
 [Slice 42](roadmap/slices/slice-42.md)). See the
 [Emergent AI Track Overview](roadmap/tracks/emergent-ai.md).
 
@@ -1006,14 +1031,20 @@ features such as combat, spawning, rules, encounters, or other gameplay
 domains. Controllers own feature orchestration: small queues, budgets,
 cooldowns, priority/conflict policy, and handoff between processors. They
 emit `SimulationFrame` outputs or deferred structural commands and call
-processors with typed `DataSystem` views (`.grok/rules/simulation.md`).
+processors with typed `DataSystem` views (`.cursor/rules/simulation.mdc`).
 
 Landed pipeline-owned domain controllers (beside processors):
 
 - `DigController` — dig intents → world-tile edits + stimuli/events, and plane
-  traversal: `PlaneEntrySystem` gathers, on workers, each AI agent that entered a
-  new cell where it could change plane (a ramp-link cell, or a hole with a level
-  below) or lacks `world_level`, and classifies that cell there (`PlaneTarget`:
+  traversal: `PlaneEntrySystem` walks movement rows and the mirrored
+  collision-bounds columns on workers. A row with an AI agent, bounds, and a
+  tier that allows movement, other than the player, is tested in one masked
+  kernel (`laneCellEntries`), tail included. The center is
+  `(position + offset) + size * 0.5`. The player is not in that gather:
+  `playerCellEntry` uses the same center from `collisionBoundsConst`, and a
+  player without a body or without bounds is not an entry. A gathered cell
+  is classified where plane traversal could act (a ramp-link cell, or a hole
+  with a level below) or the agent lacks `world_level` (`PlaneTarget`:
   the action, target level, landing floor layer, whether a carve is needed;
   through the one `planeTarget` the player's own path also uses). The reserve
   then decides every traversal in commit order in O(1) per entry through
@@ -1180,9 +1211,9 @@ impacts and collision audio, replacing two scans of every contact.
 ### Spatial index
 
 `SpatialIndexSystem` (`src/game/systems/spatial_index.zig`) is the pipeline's one
-neighbor index. `spatial_index_build` builds it each step from the unstaggered
-cognition halo at the previous step's positions and levels, and every neighbor
-query that step reads it (`.grok/rules/simulation.md`).
+neighbor index. `spatial_index_build` builds it each step from every AI row
+at the previous step's positions and levels, and every neighbor query that
+step reads it (`.cursor/rules/simulation.mdc` § Scope and tiers).
 
 - **Key and records.** Each entry sorts by one 128-bit key: level | chunk_y |
   chunk_x | faction | local_y | local_x | slot. Cells tile the world's chunk grid
@@ -1190,7 +1221,7 @@ query that step reads it (`.grok/rules/simulation.md`).
   chunk edge), and positions off the grid clamp to its edge cells. Level and
   chunk group entries by their storage unit; faction orders them ahead of
   position inside the chunk because every hot query filters on it
-  (`.grok/rules/memory-performance.md` § Data-oriented design). The entry
+  (`.cursor/rules/memory-performance.mdc` § Data-oriented design). The entry
   columns (`x`, `y`, `agent_radius`, `entity_index`, `entity_generation`,
   `population_row`, `cognition_phase`) are dense in key order. `agent_radius`
   is 0 when the body has no steering component. Each populated chunk has one
@@ -1213,17 +1244,13 @@ query that step reads it (`.grok/rules/simulation.md`).
 - **Shared blocks.** A query's key is (level, own cell, scan box, factions); radius
   and budget stay out of it. Consecutive queries with one key share one
   `NeighborBlock`, a stack copy of the key's entry stream filled on demand, so the
-  agents of one cell walk their neighborhood once (`.grok/rules/engine-design.md`
+  agents of one cell walk their neighborhood once (`.cursor/rules/engine-design.mdc`
   § Cost model) while each still tests its own position, radius, budget, and FOV.
   AI keeps one block per query kind per range, perception one per range, and
   steering one per avoidance range; AI and perception each count their fills.
-- **Think set.** `ai_cognition_order` (`SimulationScopeSystem.compactCognition`)
-  keeps the indexed rows whose `cognition_phase` is this step's (or
-  `always_active`; every row with no cognition region), in cell-major order: records in key order, each by (local_y, local_x, faction, slot).
-  `CellMajorSpan` walks any window of cell-major positions, so ranges split a
-  dense chunk like any other. Rows sharing a cell sit together in every think-set
-  stage, which is what lets blocks reuse; every result is the same for any think
-  order.
+- **Cell windows.** `cellMajorSpan` walks any window of the key order, so a
+  range splits a dense chunk like any other. The think set is not these
+  records ([Tiers and scope](#tiers-and-scope)).
 - **Workers.** The build runs three stages, each under a tuner the index owns:
   `index_bucket` over population slots (resolve each body once, pack its key in
   lanes, place it in one of 64 key bands chosen from a fixed 256-slot sample),
@@ -1232,7 +1259,7 @@ query that step reads it (`.grok/rules/simulation.md`).
   over cells (row parts, records, directory slots). Main picks the splitters, sums
   the band prefixes, and fits the directories; `buildSerial` runs one band on the
   calling thread. Only the sort, the build's cost driver, records
-  `.spatial_index_build` in the runtime perf log (`.grok/rules/threading.md`).
+  `.spatial_index_build` in the runtime perf log (`.cursor/rules/threading.mdc`).
 
 ### Perception
 
@@ -1359,7 +1386,7 @@ with no steering component. Collision response still resolves after movement.
 ### Path requests
 
 `PathfindingSystem` (`src/game/systems/pathfinding/`) is a frame-delayed, Z-aware
-grid pathfinding processor (rules: `.grok/rules/pathfinding.md`). It runs two
+grid pathfinding processor (rules: `.cursor/rules/pathfinding.mdc`). It runs two
 solver modes per request kind: budget-bounded goal-keyed A* for individual goals,
 and a demand-driven shared-goal reverse-Dijkstra flow field for declared `group`
 requests. It owns the nav graph (§ Nav Graph And Reaction), the pending queue (a
@@ -1438,7 +1465,7 @@ cell on the agent's level. A two-tier ladder bounds each attempt: tier 0 runs in
 the participant's corridor scratch at 4096 abstract nodes and 512 stitched cells;
 exhausting it promotes the request once to tier 1, which runs in the tier-1 pool
 entry of its escalated admission index at fixed caps of 16384 nodes and 2048 cells,
-never derived from world size (`.grok/rules/budgets-capacities.md`). At tier 1:
+never derived from world size (`.cursor/rules/budgets-capacities.mdc`). At tier 1:
 
 - a stitch stopped by its cell or segment cap publishes its prefix as `.partial`
   when the prefix leaves its start cell, else drops;
@@ -1489,7 +1516,7 @@ unchanged level and chunk counts, opens only new levels on an append, and walks
 every level only when the chunk count changed; `ChunkDirectory.truncateLevels`
 drops closed levels and returns header storage once at most half is used.
 
-The result cache (`caches.zig`) is goal-keyed (`.grok/rules/pathfinding.md`): a
+The result cache (`caches.zig`) is goal-keyed (`.cursor/rules/pathfinding.mdc`): a
 `CacheCore` slot table and entry records (4 results per agent; round-robin victims,
 never a refusal; TTL 300 steps) whose record index is the owner id in the path
 registry. Each entry stores its path exactly in a paged inline stripe of
@@ -1576,7 +1603,7 @@ boundary. The current event payloads cover structural
 entity/component changes, world tile/obstacle changes, and navigation-region
 invalidation. Event records carry only stable entity IDs, component enums,
 reason enums, compact coordinates, and small scalar payloads
-(`.grok/rules/simulation.md`).
+(`.cursor/rules/simulation.mdc`).
 
 High-volume streams stay specialized. Collision contacts, collision triggers,
 navigation intents, movement intents, path requests, render-prep commands, and
@@ -1596,7 +1623,7 @@ nav graph (§ Nav Graph And Reaction).
 
 The nav graph (`nav_graph.zig`, `nav_grid.zig`, `connectivity.zig`, the one-way
 closure in `connectivity_closure.zig`) is stored per chunk
-(`.grok/rules/budgets-capacities.md`). With a world, a nav cell is a tile and
+(`.cursor/rules/budgets-capacities.mdc`). With a world, a nav cell is a tile and
 a nav chunk the world's chunk (`NavExtent.world`, one `ChunkGeometry`);
 bounds, `nav_cell_size`, and `nav_chunk_tiles` shape only a world-less build.
 
@@ -1610,7 +1637,7 @@ bounds, `nav_cell_size`, and `nav_chunk_tiles` shape only a world-less build.
   4 × ceil(E / 2)), its open link-endpoint portals, the links leaving them, and one
   connectivity node per portal-bearing label. Records, link slots, and nodes are
   pools with exact free lists (`growPool`), so a release never allocates. Graph
-  node ids never leave a batch (`.grok/rules/pathfinding.md`).
+  node ids never leave a batch (`.cursor/rules/pathfinding.mdc`).
 - **Connectivity.** Each node's row holds a comp, and every comp hangs off one
   root, so two nodes connect over border mirrors and two-way links exactly when
   their comps share a root. Over the roots sits the exact one-way closure: a
@@ -1636,7 +1663,7 @@ bounds, `nav_cell_size`, and `nav_chunk_tiles` shape only a world-less build.
   its own footprint chunks, never the static count.
 
 `PathfindingSystem` owns the post-commit nav reaction end to end
-(`.grok/rules/pathfinding.md`; `nav_reaction.zig`, eviction in `eviction.zig`).
+(`.cursor/rules/pathfinding.mdc`; `nav_reaction.zig`, eviction in `eviction.zig`).
 Writers record what changed, never the reaction: a terrain writer (the dig
 stage, plane traversal's carve batch) reserves its record before its world write
 (`reserveTerrainNavRecord`) and records its appended events right after it, even
@@ -1691,7 +1718,7 @@ equalize the family's claimed counts, and main merges claims, joins, and queue
 splices in item order at O(1) per item; every round runs under one profile selected
 once and recorded once (`RoundDispatch`). A removal therefore costs about its smaller
 side when it splits a component, or the reach until both floods meet when it does
-not, the reachability exception in `.grok/rules/budgets-capacities.md` (measured:
+not, the reachability exception in `.cursor/rules/budgets-capacities.mdc` (measured:
 at most ~2.2× the smaller side, a thin tunnel ~2× its length, flat in level side
 256–2048, `e793590`). A change touching no one-way system does no closure work. A
 touched system re-resolves its links (threaded per link), masks the rows whose reach
@@ -1717,7 +1744,7 @@ graph's `NavStage` tuners (`plan`, `remask`, `patch`, `conn_seed`, `conn_gather`
 create, a full rebuild, a step's level appends and content rebuilds) run on the
 separate `nav_build` set, started fresh on the one-off config at every build
 (`Tuners.startNavBuild`). The main thread keeps O(1) work per item
-(`.grok/rules/threading.md`); a single dominant one-way system's Tarjan is one
+(`.cursor/rules/threading.mdc`); a single dominant one-way system's Tarjan is one
 item, so it runs where the thread system places one item, and its rows thread. The
 runtime perf log records `nav_remask`, `nav_connect` (the flood rounds), `nav_closure`
 (the closure rows), and `nav_evict`. `NavUpdateStats` folds the plan, remask, and
@@ -1760,4 +1787,4 @@ or NEON on ARM targets, when the target and optimization mode make that
 profitable. Platform intrinsics such as x86 or ARM-specific calls stay hidden
 from gameplay.
 
-When to use them: `.grok/rules/memory-performance.md`.
+When to use them: `.cursor/rules/memory-performance.mdc`.

@@ -8,19 +8,19 @@
 //! plus a link word chaining it to the next deeper resident layer, and a block per
 //! mixed chunk inside the chunk window. Directories and blocks are two allocation
 //! classes over one bump high water with a free list each. The mirror keeps each
-//! resident layer's directory words as uploaded and the allocator; edits hold no
-//! mirror memory. A pan across a chunk boundary uploads the entering chunks, a
-//! layer entering the window its directory and the blocks of its mixed window
-//! chunks, and a changed chunk of a layer flagged changed its word or whole block
-//! once (the CPU block's change mark). `plan` sizes and reserves a sync without
-//! changing anything a retry depends on; `commit` then applies it, clears the marks
-//! it uploads, and writes the upload batch without allocating.
+//! resident layer's directory words as uploaded and the allocator. An edit of a
+//! resident in-window chunk records that chunk; `plan` walks the list and uploads
+//! the chunk's word or whole block once (the CPU block's change mark). A chunk or
+//! layer outside the window uploads whole when it enters. `plan` sizes and reserves
+//! a sync without changing anything a retry depends on; `commit` then applies it,
+//! clears the marks it uploads, and writes the upload batch without allocating.
 
 const std = @import("std");
 const ChunkGeometry = @import("terrain.zig").ChunkGeometry;
 const DenseLayerStore = @import("terrain.zig").DenseLayerStore;
 const TileDataId = @import("../../render/renderer.zig").TileDataId;
 const TileStoreSpan = @import("../../render/renderer.zig").TileStoreSpan;
+const TileUploadOp = @import("../../render/renderer.zig").TileUploadOp;
 const packTileData = @import("../../render/renderer.zig").packTileData;
 const tile_data_pad_cell = @import("../../render/renderer.zig").tile_data_pad_cell;
 const tile_store_max_elements = @import("../../render/renderer.zig").tile_store_max_elements;
@@ -30,6 +30,32 @@ const tile_store_uniform_bit = @import("../../render/renderer.zig").tile_store_u
 const tileStoreBlockElements = @import("../../render/renderer.zig").tileStoreBlockElements;
 const tileStoreUniformWord = @import("../../render/renderer.zig").tileStoreUniformWord;
 const pdqSort = @import("../../core/sort.zig").pdq;
+const ThreadSystem = @import("../../app/thread_system.zig").ThreadSystem;
+const AdaptiveWorkTuner = @import("../../app/thread_system.zig").AdaptiveWorkTuner;
+const BatchStats = @import("../../app/thread_system.zig").BatchStats;
+const Dispatch = @import("../../app/thread_system.zig").Dispatch;
+const StageControls = @import("../../app/thread_system.zig").StageControls;
+const ParallelRange = @import("../../app/thread_system.zig").ParallelRange;
+const WorkerId = @import("../../app/thread_system.zig").WorkerId;
+const runStage = @import("../../app/thread_system.zig").runStage;
+
+/// Worker ranges of the upload fill. One cache line of `u32`s, so neighbouring ranges
+/// share at most the line at their boundary. The last range holds the tail.
+pub const gpu_tile_copy_range_alignment_items: usize = 16;
+comptime {
+    std.debug.assert(gpu_tile_copy_range_alignment_items * @sizeOf(u32) == 64);
+}
+
+/// Threading for one upload fill: null at the call runs the job inline.
+pub const GpuTileCopyThreads = struct {
+    thread_system: *ThreadSystem,
+    tuner: *AdaptiveWorkTuner,
+    controls: StageControls = .{},
+};
+
+/// Where `fillUploadValues` reads. `regions` is this sync's spans; `ops` is a carried
+/// merge, with `old_values` for the ops that are not new.
+pub const UploadFillSource = enum { regions, ops };
 
 /// `gpu_slot` of a dense layer that is not resident.
 pub const no_slot: u32 = std.math.maxInt(u32);
@@ -121,8 +147,8 @@ pub const SyncPlan = struct {
     layers_changed: bool = false,
     side: u32 = 0,
     window: ChunkWindow = .{},
-    /// The plan scanned the window chunks of layers flagged changed; the commit
-    /// uploads them and clears every resident layer's flag.
+    /// The plan walked the chunks recorded since the last sync; the commit uploads
+    /// them and clears every resident layer's flag and that list.
     edits: bool = false,
     enter_count: usize = 0,
     evict_count: usize = 0,
@@ -142,6 +168,8 @@ const Region = struct {
     slot: u32,
     // Toroidal word for `directory_word`; level chunk for `block`.
     index: u32,
+    /// Element where this region's values start in the upload stream, after the dst sort.
+    value_at: u32 = 0,
 };
 
 // How one resident chunk's GPU directory word and block must change to match the
@@ -156,6 +184,15 @@ const PlannedEdit = struct {
     word: u32,
     chunk: u32,
     change: ChunkChange,
+};
+
+/// One resident in-window chunk recorded at the edit, before `plan` runs.
+/// `word` is its toroidal directory index at the side the bit was set.
+pub const ChangedChunk = struct {
+    layer: u32,
+    chunk: u32,
+    slot: u32,
+    word: u32,
 };
 
 pub const GpuTileMirror = struct {
@@ -185,12 +222,29 @@ pub const GpuTileMirror = struct {
     plan_enter: std.ArrayList(u32) = .empty,
     plan_order: std.ArrayList(u32) = .empty,
     plan_stays: std.ArrayList(bool) = .empty,
-    // The changed chunks of flagged staying layers, in slot then chunk order.
+    // The changed chunks of flagged staying layers, in record order.
     plan_edits: std.ArrayList(PlannedEdit) = .empty,
+    /// Resident in-window chunks edited since the last sync that cleared them.
+    /// One entry per chunk; `changed_marks` is the dedup bit.
+    changed_chunks: std.ArrayList(ChangedChunk) = .empty,
+    /// One bit per directory word of each slot at the current `side`: index
+    /// `slot * side * side + toroidal word`. Set while that chunk is in
+    /// `changed_chunks`.
+    changed_marks: std.bit_set.DynamicBitSetUnmanaged = .{},
+    /// Same index as `changed_marks`. Set while a list slot is reserved for that
+    /// chunk and it is not recorded yet. `changed_held` is how many.
+    held_marks: std.bit_set.DynamicBitSetUnmanaged = .{},
+    changed_held: usize = 0,
+    /// Marks for a side change, installed at commit. Empty while `side` is stable.
+    next_marks: std.bit_set.DynamicBitSetUnmanaged = .{},
+    next_marks_side: u32 = 0,
     regions: std.ArrayList(Region) = .empty,
-    /// The last commit's upload batch for `Renderer.queueTileStoreUploads`.
+    /// The last commit's upload spans, dst order. A renderer sync adopts `values`; a sync
+    /// with no renderer leaves both here.
     spans: std.ArrayList(TileStoreSpan) = .empty,
     values: std.ArrayList(u32) = .empty,
+    // Carried-batch value ops (`planTileStoreMerge`). Reserved only while a batch is pending.
+    copy_ops: std.ArrayList(TileUploadOp) = .empty,
     resident_bytes_reported: bool = false,
     width_drop_reported: bool = false,
     window_clip_reported: bool = false,
@@ -208,9 +262,14 @@ pub const GpuTileMirror = struct {
         self.plan_order.deinit(allocator);
         self.plan_stays.deinit(allocator);
         self.plan_edits.deinit(allocator);
+        self.changed_chunks.deinit(allocator);
+        self.changed_marks.deinit(allocator);
+        self.held_marks.deinit(allocator);
+        self.next_marks.deinit(allocator);
         self.regions.deinit(allocator);
         self.spans.deinit(allocator);
         self.values.deinit(allocator);
+        self.copy_ops.deinit(allocator);
         self.* = undefined;
     }
 
@@ -227,6 +286,13 @@ pub const GpuTileMirror = struct {
         self.regions.clearRetainingCapacity();
         self.spans.clearRetainingCapacity();
         self.values.clearRetainingCapacity();
+        self.copy_ops.clearRetainingCapacity();
+    }
+
+    /// Room for one carried merge's ops: `old_spans + 2 * new_spans`. Call before the fill,
+    /// only when a batch is already pending.
+    pub fn reserveCopyOps(self: *GpuTileMirror, allocator: std.mem.Allocator, old_spans: usize, new_spans: usize) error{OutOfMemory}!void {
+        try self.copy_ops.ensureTotalCapacity(allocator, old_spans + 2 * new_spans);
     }
 
     /// Whether the layout describes `store`'s contents: false once a store was
@@ -257,12 +323,12 @@ pub const GpuTileMirror = struct {
 
     /// Sizes one sync and reserves every growth it needs. `desired` is the resident
     /// set when the layers, window, or side may have changed, null otherwise.
-    /// `layer_changed` is non-null when some resident layer is flagged changed; a
-    /// flagged layer that stays has its chunks in both the current and the new window
-    /// compared with the uploaded words. Changes nothing a retry depends on (it fills
-    /// only plan scratch), so an OOM leaves residency, window, flags, and marks
+    /// `layer_changed` is non-null when some resident layer is flagged changed; the
+    /// chunks recorded since the last sync that stay in both windows are compared
+    /// with the uploaded words. Changes nothing a retry depends on (it fills only
+    /// plan scratch), so an OOM leaves residency, window, flags, and recorded chunks
     /// intact. Costs O(resident layers × window chunks) when `desired` is set, plus
-    /// O(window chunks) per flagged layer; never depends on chunks outside the window.
+    /// O(recorded chunks); an edit never scans the window.
     pub fn plan(
         self: *GpuTileMirror,
         allocator: std.mem.Allocator,
@@ -272,6 +338,7 @@ pub const GpuTileMirror = struct {
         layer_changed: ?[]const bool,
         desired: ?Residency,
     ) error{OutOfMemory}!SyncPlan {
+        self.retireNextMarks(allocator);
         const block_elements = tileStoreBlockElements(geom.chunk_tiles);
         var result = SyncPlan{ .side = self.side, .window = self.window };
         var dir_frees: usize = 0;
@@ -360,47 +427,47 @@ pub const GpuTileMirror = struct {
             for (self.order.items) |slot| stays[slot] = true;
         }
 
-        if (layer_changed) |changed| {
+        if (layer_changed != null or self.changed_chunks.items.len != 0) {
             result.edits = true;
             const edit_window = intersect(self.window, result.window);
-            for (self.order.items) |slot| {
-                if (!stays[slot] or !changed[self.slot_layer.items[slot]]) continue;
-                // Room for every chunk of this layer's scan, so the scan appends without
-                // growing; the list keeps only the chunks that change.
-                try self.plan_edits.ensureUnusedCapacity(allocator, edit_window.count());
-                // SIMD verdict: scalar. A branchy per-chunk directory decode against the
-                // uploaded word.
-                var chunks = WindowChunks.init(edit_window);
-                while (chunks.next()) |chunk| {
-                    const change = self.chunkChange(geom, stores, slot, chunk.x, chunk.y);
-                    switch (change) {
-                        .none => continue,
-                        .set_word => {
-                            result.span_count += 1;
-                            result.value_count += 1;
-                        },
-                        .free_block => {
-                            block_frees += 1;
-                            result.span_count += 1;
-                            result.value_count += 1;
-                        },
-                        .take_block => {
-                            block_takes += 1;
-                            result.span_count += 2;
-                            result.value_count += 1 + block_elements;
-                        },
-                        .rewrite_block => {
-                            result.span_count += 1;
-                            result.value_count += block_elements;
-                        },
-                    }
-                    self.plan_edits.appendAssumeCapacity(.{
-                        .slot = slot,
-                        .word = self.toroidalWord(chunk.x, chunk.y),
-                        .chunk = chunk.y * geom.chunks_x + chunk.x,
-                        .change = change,
-                    });
+            // One slot per recorded chunk, so the walk appends without growing.
+            try self.plan_edits.ensureUnusedCapacity(allocator, self.changed_chunks.items.len);
+            // SIMD verdict: scalar. A branchy per-chunk directory decode against the
+            // uploaded word. The walk is the recorded list, not the window.
+            for (self.changed_chunks.items) |entry| {
+                if (entry.slot >= stays.len or !stays[entry.slot]) continue;
+                if (self.slot_layer.items[entry.slot] != entry.layer) continue;
+                const chunk_y = entry.chunk / geom.chunks_x;
+                const chunk_x = entry.chunk - chunk_y * geom.chunks_x;
+                if (!edit_window.contains(chunk_x, chunk_y)) continue;
+                const change = self.chunkChange(geom, stores, entry.slot, chunk_x, chunk_y);
+                switch (change) {
+                    .none => continue,
+                    .set_word => {
+                        result.span_count += 1;
+                        result.value_count += 1;
+                    },
+                    .free_block => {
+                        block_frees += 1;
+                        result.span_count += 1;
+                        result.value_count += 1;
+                    },
+                    .take_block => {
+                        block_takes += 1;
+                        result.span_count += 2;
+                        result.value_count += 1 + block_elements;
+                    },
+                    .rewrite_block => {
+                        result.span_count += 1;
+                        result.value_count += block_elements;
+                    },
                 }
+                self.plan_edits.appendAssumeCapacity(.{
+                    .slot = entry.slot,
+                    .word = self.toroidalWord(chunk_x, chunk_y),
+                    .chunk = entry.chunk,
+                    .change = change,
+                });
             }
         }
 
@@ -433,17 +500,19 @@ pub const GpuTileMirror = struct {
         // bumps never exceed its peak live count.
         std.debug.assert(required <= tile_store_max_elements);
         result.required_elements = @intCast(required);
+        // Cover every slot this commit can leave resident, so the next edit records
+        // without allocating. A side change lands in `next_marks` until commit.
+        try self.prepareChangedMarks(allocator, slot_count, result.side);
         return result;
     }
 
     /// Applies `sync_plan` (from `plan` with the same inputs, nothing changed since)
-    /// and writes the upload batch into `spans`/`values`, sorted and disjoint, each
-    /// span a whole directory, one word, one link, or one block. Clears the change
-    /// mark of every block it uploads and, after a plan with edits, every resident
-    /// layer's `layer_changed` flag. Allocation-free. Frees come first (evictions,
-    /// chunks leaving, edits), then takes (edits, chunks entering, layers entering),
-    /// then links.
-    pub fn commit(
+    /// through the upload's span list. Does not write values. Clears the change mark
+    /// of every block it uploads and, after a plan with edits, every resident layer's
+    /// `layer_changed` flag and the recorded chunks. Allocation-free. Frees come first
+    /// (evictions, chunks leaving, edits), then takes (edits, chunks entering, layers
+    /// entering), then links.
+    pub fn commitStructure(
         self: *GpuTileMirror,
         sync_plan: *const SyncPlan,
         geom: ChunkGeometry,
@@ -460,8 +529,15 @@ pub const GpuTileMirror = struct {
         const new_window = sync_plan.window;
 
         if (sync_plan.relayout) {
+            const old_side = self.side;
             self.dropLayout(layer_slots, layer_changed);
             self.side = sync_plan.side;
+            // Install the spare set sized for this side. None was staged when the
+            // new layout has no slots.
+            if (old_side != 0 and self.next_marks_side == sync_plan.side) {
+                std.mem.swap(std.bit_set.DynamicBitSetUnmanaged, &self.changed_marks, &self.next_marks);
+                self.next_marks_side = 0;
+            }
         } else if (sync_plan.residency_changed) {
             for (self.plan_evict.items) |slot| {
                 self.freeBlocks(slot, old_window, .{});
@@ -503,6 +579,7 @@ pub const GpuTileMirror = struct {
             for (self.order.items) |slot| {
                 if (self.slot_layer.items[slot] != no_layer) layer_changed[self.slot_layer.items[slot]] = false;
             }
+            self.discardChangedChunks();
         }
 
         if (sync_plan.residency_changed) {
@@ -541,25 +618,71 @@ pub const GpuTileMirror = struct {
         }
 
         pdqSort(Region, self.regions.items, {}, regionLessThan);
-        const block_cells = geom.blockCells();
-        for (self.regions.items) |region| {
+        var value_at: u32 = 0;
+        for (self.regions.items) |*region| {
+            region.value_at = value_at;
+            value_at += region.count;
             self.spans.appendAssumeCapacity(.{ .dst_element = region.dst, .count = region.count });
-            switch (region.kind) {
-                .directory => self.values.appendSliceAssumeCapacity(self.slotWords(region.slot)),
-                .directory_word, .link => self.values.appendAssumeCapacity(self.slotWords(region.slot)[region.index]),
-                .block => {
-                    const store = &stores[self.slot_layer.items[region.slot]];
-                    packTileData(store.chunkCells(block_cells, region.index).?, self.values.addManyAsSliceAssumeCapacity(block_elements));
-                    store.clearBlockChanged(region.index);
-                },
-            }
+            if (region.kind == .block) stores[self.slot_layer.items[region.slot]].clearBlockChanged(region.index);
         }
+        std.debug.assert(value_at == sync_plan.value_count);
+        std.debug.assert(self.spans.items.len == sync_plan.span_count);
+        // Drop reservations no write recorded. Capacity stays for the next edit.
+        self.clearHeldChunks();
+    }
+
+    /// `commitStructure` plus the fill of `values` to `sync_plan.value_count`. Null
+    /// `threads` runs the fill inline. Allocation-free. The batch is the fill's.
+    pub fn commit(
+        self: *GpuTileMirror,
+        sync_plan: *const SyncPlan,
+        geom: ChunkGeometry,
+        stores: []DenseLayerStore,
+        layer_slots: []u32,
+        layer_changed: []bool,
+        threads: ?GpuTileCopyThreads,
+    ) BatchStats {
+        self.commitStructure(sync_plan, geom, stores, layer_slots, layer_changed);
+        const dest = self.values.addManyAsSliceAssumeCapacity(sync_plan.value_count);
+        const batch = self.fillUploadValues(dest, .regions, &.{}, threads, geom, stores);
         std.debug.assert(self.spans.items.len == sync_plan.span_count and self.values.items.len == sync_plan.value_count);
+        return batch;
+    }
+
+    /// Copies this sync's upload values into `dest`. `source` is the region list, or the
+    /// carried op list plus `old_values`. One `u32` per item; null `threads` runs inline.
+    /// Workers write only `dest`. The fill is a short contiguous copy, and a worker
+    /// dispatch costs more than it, so the tuner keeps the production path inline.
+    pub fn fillUploadValues(
+        self: *const GpuTileMirror,
+        dest: []u32,
+        source: UploadFillSource,
+        old_values: []const u32,
+        threads: ?GpuTileCopyThreads,
+        geom: ChunkGeometry,
+        stores: []const DenseLayerStore,
+    ) BatchStats {
+        var job = GpuTileCopyJob{
+            .regions = self.regions.items,
+            .ops = self.copy_ops.items,
+            .from_ops = source == .ops,
+            .old_values = old_values,
+            .dest = dest,
+            .slot_words = self.slot_words.items,
+            .slot_layer = self.slot_layer.items,
+            .side = self.side,
+            .stores = stores,
+            .block_cells = geom.blockCells(),
+            .range_count = 1,
+        };
+        const dispatch = if (threads) |copy| Dispatch.init(copy.thread_system, copy.tuner, copy.controls) else null;
+        return runStage(dispatch, dest.len, gpu_tile_copy_range_alignment_items, &job, &job.range_count, gpuTileCopyJob);
     }
 
     // Drops every slot and the allocator, keeping capacity; no layer stays resident
     // or flagged changed.
     fn dropLayout(self: *GpuTileMirror, layer_slots: []u32, layer_changed: []bool) void {
+        self.discardChangedChunks();
         for (self.order.items) |slot| {
             layer_slots[self.slot_layer.items[slot]] = no_slot;
             layer_changed[self.slot_layer.items[slot]] = false;
@@ -673,6 +796,106 @@ pub const GpuTileMirror = struct {
         return (chunk_y & mask) * self.side + (chunk_x & mask);
     }
 
+    fn markIndex(self: *const GpuTileMirror, slot: u32, word: u32) usize {
+        return @as(usize, slot) * self.side * self.side + word;
+    }
+
+    /// Whether recording resident `slot`'s chunk (`chunk_x`, `chunk_y`) would append.
+    /// False when the layer is not resident, the chunk is outside the window, or
+    /// this chunk is already recorded. O(1).
+    pub fn changedChunkIsNew(self: *const GpuTileMirror, slot: u32, chunk_x: u32, chunk_y: u32) bool {
+        if (slot == no_slot or self.side == 0 or !self.window.contains(chunk_x, chunk_y)) return false;
+        return !self.changed_marks.isSet(self.markIndex(slot, self.toroidalWord(chunk_x, chunk_y)));
+    }
+
+    /// Room for `count` more recorded chunks. Call before the edit when
+    /// `changedChunkIsNew` is true, so the record appends without allocating.
+    pub fn reserveChangedChunks(self: *GpuTileMirror, allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!void {
+        try self.changed_chunks.ensureUnusedCapacity(allocator, count);
+    }
+
+    /// One list slot for resident (`slot`, `chunk_x`, `chunk_y`) when recording it
+    /// would append. While recorded `len` has not moved, each distinct chunk adds
+    /// one slot; a later cell of a chunk already reserved does not. O(1).
+    pub fn reserveChangedChunk(self: *GpuTileMirror, allocator: std.mem.Allocator, slot: u32, chunk_x: u32, chunk_y: u32) error{OutOfMemory}!void {
+        if (!self.changedChunkIsNew(slot, chunk_x, chunk_y)) return;
+        const index = self.markIndex(slot, self.toroidalWord(chunk_x, chunk_y));
+        if (self.held_marks.bit_length != self.changed_marks.bit_length) {
+            try self.held_marks.resize(allocator, self.changed_marks.bit_length, false);
+        }
+        if (self.held_marks.isSet(index)) return;
+        const held = self.changed_held + 1;
+        try self.changed_chunks.ensureTotalCapacity(allocator, self.changed_chunks.items.len + held);
+        self.held_marks.set(index);
+        self.changed_held = held;
+    }
+
+    /// Records one changed chunk of resident `slot`. No-op unless `changedChunkIsNew`;
+    /// the caller reserved one slot in that case. O(1).
+    pub fn recordChangedChunk(self: *GpuTileMirror, layer: u32, slot: u32, chunk_x: u32, chunk_y: u32, chunk: u32) void {
+        if (!self.changedChunkIsNew(slot, chunk_x, chunk_y)) return;
+        const word = self.toroidalWord(chunk_x, chunk_y);
+        const index = self.markIndex(slot, word);
+        if (index < self.held_marks.bit_length and self.held_marks.isSet(index)) {
+            self.held_marks.unset(index);
+            std.debug.assert(self.changed_held > 0);
+            self.changed_held -= 1;
+        }
+        self.changed_marks.set(index);
+        self.changed_chunks.appendAssumeCapacity(.{
+            .layer = layer,
+            .chunk = chunk,
+            .slot = slot,
+            .word = word,
+        });
+    }
+
+    // Clears unrecorded reservations. O(1) when nothing is held.
+    fn clearHeldChunks(self: *GpuTileMirror) void {
+        if (self.changed_held == 0) return;
+        self.held_marks.unsetAll();
+        self.changed_held = 0;
+    }
+
+    // Drops every recorded chunk and clears its dedup bit. O(recorded chunks).
+    fn discardChangedChunks(self: *GpuTileMirror) void {
+        const words = @as(usize, self.side) * @as(usize, self.side);
+        if (words != 0 and self.changed_marks.bit_length != 0) {
+            for (self.changed_chunks.items) |entry| {
+                const index = @as(usize, entry.slot) * words + entry.word;
+                if (index < self.changed_marks.bit_length) self.changed_marks.unset(index);
+            }
+        }
+        self.changed_chunks.clearRetainingCapacity();
+        self.clearHeldChunks();
+    }
+
+    // Frees a spare mark set that commit already swapped out, or one left behind
+    // by a layout drop. A prepared side change (spare side set, layout still live)
+    // stays for the retry.
+    fn retireNextMarks(self: *GpuTileMirror, allocator: std.mem.Allocator) void {
+        if (self.next_marks.bit_length == 0) return;
+        if (self.side != 0 and self.next_marks_side != 0) return;
+        self.next_marks.deinit(allocator);
+        self.next_marks = .{};
+        self.next_marks_side = 0;
+    }
+
+    // Bits for `slots` at `side`, so a later edit can record without allocating.
+    // The current side grows in place. A new side is staged until commit installs it.
+    fn prepareChangedMarks(self: *GpuTileMirror, allocator: std.mem.Allocator, slots: usize, side: u32) error{OutOfMemory}!void {
+        if (slots == 0 or side == 0) return;
+        const bits = slots * @as(usize, side) * side;
+        if (self.side == side or self.side == 0) {
+            if (self.changed_marks.bit_length < bits) try self.changed_marks.resize(allocator, bits, false);
+            return;
+        }
+        if (self.next_marks_side == side and self.next_marks.bit_length >= bits) return;
+        try self.next_marks.resize(allocator, bits, false);
+        self.next_marks.unsetAll();
+        self.next_marks_side = side;
+    }
+
     fn appendRegion(self: *GpuTileMirror, kind: RegionKind, slot: u32, index: u32, count: u32) void {
         self.regions.appendAssumeCapacity(.{ .dst = self.slot_dir.items[slot] + index, .count = count, .kind = kind, .slot = slot, .index = index });
     }
@@ -740,31 +963,110 @@ fn overlap(a: ChunkWindow, b: ChunkWindow) usize {
     return intersect(a, b).count();
 }
 
-// Row-major walk over a window's chunks.
-const WindowChunks = struct {
-    window: ChunkWindow,
-    x: u32,
-    y: u32,
-
-    fn init(window: ChunkWindow) WindowChunks {
-        return .{ .window = window, .x = window.min_x, .y = if (window.width() == 0) window.max_y else window.min_y };
-    }
-
-    fn next(self: *WindowChunks) ?struct { x: u32, y: u32 } {
-        if (self.y >= self.window.max_y) return null;
-        const chunk_x = self.x;
-        const chunk_y = self.y;
-        self.x += 1;
-        if (self.x >= self.window.max_x) {
-            self.x = self.window.min_x;
-            self.y += 1;
-        }
-        return .{ .x = chunk_x, .y = chunk_y };
-    }
-};
-
 fn regionLessThan(_: void, lhs: Region, rhs: Region) bool {
     return lhs.dst < rhs.dst;
+}
+
+const GpuTileCopyJob = struct {
+    regions: []const Region,
+    ops: []const TileUploadOp,
+    from_ops: bool,
+    old_values: []const u32,
+    dest: []u32,
+    slot_words: []const u32,
+    slot_layer: []const u32,
+    side: u32,
+    stores: []const DenseLayerStore,
+    block_cells: usize,
+    range_count: usize,
+};
+
+// SIMD verdict: scalar. A range mixes one-word stores and block copies; the block body is
+// `packTileData` (a memcpy of the cell bytes on little-endian), not a `simd.zig` kernel.
+fn gpuTileCopyJob(context: *anyopaque, range: ParallelRange, _: WorkerId) void {
+    const job: *const GpuTileCopyJob = @ptrCast(@alignCast(context));
+    std.debug.assert(range.index < job.range_count);
+    std.debug.assert(range.start <= range.end and range.end <= job.dest.len);
+    if (job.from_ops) {
+        fillUploadOps(job, range);
+    } else {
+        fillUploadRegions(job, range);
+    }
+}
+
+fn fillUploadRegions(job: *const GpuTileCopyJob, range: ParallelRange) void {
+    const regions = job.regions;
+    var index = std.sort.lowerBound(Region, regions, range.start, regionEndsAtOrBefore);
+    while (index < regions.len and @as(usize, regions[index].value_at) < range.end) : (index += 1) {
+        const region = regions[index];
+        const begin = @as(usize, region.value_at);
+        const end = begin + region.count;
+        const overlap_begin = @max(begin, range.start);
+        const overlap_end = @min(end, range.end);
+        writeRegionOverlap(job, region, overlap_begin - begin, job.dest[overlap_begin..overlap_end]);
+    }
+}
+
+fn fillUploadOps(job: *const GpuTileCopyJob, range: ParallelRange) void {
+    const ops = job.ops;
+    var index = std.sort.lowerBound(TileUploadOp, ops, range.start, opEndsAtOrBefore);
+    while (index < ops.len and @as(usize, ops[index].value_at) < range.end) : (index += 1) {
+        const op = ops[index];
+        const begin = @as(usize, op.value_at);
+        const end = begin + op.count;
+        const overlap_begin = @max(begin, range.start);
+        const overlap_end = @min(end, range.end);
+        const src_offset = overlap_begin - begin;
+        const dest = job.dest[overlap_begin..overlap_end];
+        if (!op.from_new) {
+            const src = @as(usize, op.src_element) + src_offset;
+            @memcpy(dest, job.old_values[src..][0..dest.len]);
+        } else {
+            const region_index = std.sort.lowerBound(Region, job.regions, op.src_element, orderRegionValue);
+            const region = job.regions[region_index];
+            std.debug.assert(region.value_at == op.src_element and region.count == op.count);
+            writeRegionOverlap(job, region, src_offset, dest);
+        }
+    }
+}
+
+// `packTileData` packs two cells into one element. A whole block and an element overlap
+// of it are the same function; a split falls on elements, so it never breaks a pair.
+fn writeRegionOverlap(job: *const GpuTileCopyJob, region: Region, src_offset: usize, dest: []u32) void {
+    if (dest.len == 0) return;
+    const stride = directoryWords(job.side);
+    const words = job.slot_words[@as(usize, region.slot) * stride ..][0..stride];
+    switch (region.kind) {
+        .directory => @memcpy(dest, words[@as(usize, region.index) + src_offset ..][0..dest.len]),
+        .directory_word, .link => {
+            std.debug.assert(src_offset == 0 and dest.len == 1);
+            dest[0] = words[region.index];
+        },
+        .block => {
+            const cells = job.stores[job.slot_layer[region.slot]].chunkCells(job.block_cells, region.index).?;
+            const cell_start = src_offset * 2;
+            const pair_cells = dest.len * 2;
+            if (cell_start + pair_cells <= cells.len) {
+                packTileData(cells[cell_start..][0..pair_cells], dest);
+            } else {
+                packTileData(cells[cell_start..], dest);
+            }
+        },
+    }
+}
+
+fn regionEndsAtOrBefore(start: usize, region: Region) std.math.Order {
+    const end = @as(usize, region.value_at) + region.count;
+    return if (end <= start) .gt else .lt;
+}
+
+fn opEndsAtOrBefore(start: usize, op: TileUploadOp) std.math.Order {
+    const end = @as(usize, op.value_at) + op.count;
+    return if (end <= start) .gt else .lt;
+}
+
+fn orderRegionValue(src: u32, region: Region) std.math.Order {
+    return std.math.order(src, region.value_at);
 }
 
 const TestGpuStore = @import("test_support.zig").TestGpuStore;
@@ -807,11 +1109,17 @@ const TestLayers = struct {
         store.write(self.geom, self.geom.chunkOf(x, y), self.geom.localOf(x, y), tile);
     }
 
-    // Writes a cell and, on a resident layer, flags the layer changed the way
+    // Writes a cell and, on a resident in-window chunk, records it the way
     // `WorldSystem` does.
-    fn dig(self: *TestLayers, layer: usize, x: u16, y: u16, tile: u16) !void {
+    fn dig(self: *TestLayers, mirror: *GpuTileMirror, layer: usize, x: u16, y: u16, tile: u16) !void {
         try self.write(layer, x, y, tile);
-        if (self.slots[layer] != no_slot) self.changed[layer] = true;
+        const slot = self.slots[layer];
+        if (slot == no_slot) return;
+        self.changed[layer] = true;
+        const chunk_x: u32 = x >> self.geom.shift;
+        const chunk_y: u32 = y >> self.geom.shift;
+        if (mirror.changedChunkIsNew(slot, chunk_x, chunk_y)) try mirror.reserveChangedChunks(std.testing.allocator, 1);
+        mirror.recordChangedChunk(@intCast(layer), slot, chunk_x, chunk_y, self.geom.chunkOf(x, y));
     }
 
     // The flags a sync scans, or null when no layer changed.
@@ -828,7 +1136,7 @@ const TestLayers = struct {
 
     fn sync(self: *TestLayers, mirror: *GpuTileMirror, desired: ?Residency) !SyncPlan {
         const sync_plan = try mirror.plan(std.testing.allocator, self.geom, &self.stores, &self.slots, self.layerChanged(), desired);
-        mirror.commit(&sync_plan, self.geom, &self.stores, &self.slots, &self.changed);
+        _ = mirror.commit(&sync_plan, self.geom, &self.stores, &self.slots, &self.changed, null);
         try self.gpu.apply(mirror.spans.items, mirror.values.items);
         return sync_plan;
     }
@@ -938,6 +1246,12 @@ test "a side change relayouts from an empty allocator" {
     try std.testing.expectEqual(relayout.required_elements, mirror.high_water);
     try std.testing.expect(mirror.slotDirectory(layers.slots[1]) != old_directory or mirror.slotDirectory(layers.slots[0]) == 0);
     try layers.expectReadsBack(&mirror);
+
+    // Layer 1's slot sits past the previous side's mark set. A dropped swap
+    // asserts on this record; the sync then reads the dug cell back.
+    try layers.dig(&mirror, 1, 1, 1, TestLayers.dug);
+    _ = try layers.sync(&mirror, null);
+    try layers.expectReadsBack(&mirror);
 }
 
 test "layers chain topmost-first and relink when a layer enters or leaves" {
@@ -1012,17 +1326,17 @@ test "edits read back after the next sync and a split takes a freed block" {
     const block = mirror.slotWords(layers.slots[0])[0];
 
     // Repeated and overwritten edits in one mixed chunk.
-    try layers.dig(0, 1, 0, TestLayers.dug);
-    try layers.dig(0, 0, 0, TestLayers.fill);
-    try layers.dig(0, 1, 0, 9);
-    try layers.dig(0, 1, 1, TestLayers.dug);
-    try layers.dig(0, 1, 1, TestLayers.dug);
+    try layers.dig(&mirror, 0, 1, 0, TestLayers.dug);
+    try layers.dig(&mirror, 0, 0, 0, TestLayers.fill);
+    try layers.dig(&mirror, 0, 1, 0, 9);
+    try layers.dig(&mirror, 0, 1, 1, TestLayers.dug);
+    try layers.dig(&mirror, 0, 1, 1, TestLayers.dug);
     _ = try layers.sync(&mirror, null);
     try layers.expectReadsBack(&mirror);
 
     // Back to one tile frees the block; a split elsewhere in the same sync takes it.
-    for (0..2) |y| for (0..2) |x| try layers.dig(0, @intCast(x), @intCast(y), TestLayers.fill);
-    try layers.dig(0, 6, 6, TestLayers.dug);
+    for (0..2) |y| for (0..2) |x| try layers.dig(&mirror, 0, @intCast(x), @intCast(y), TestLayers.fill);
+    try layers.dig(&mirror, 0, 6, 6, TestLayers.dug);
     const high_water = mirror.high_water;
     _ = try layers.sync(&mirror, null);
     try std.testing.expectEqual(high_water, mirror.high_water);
@@ -1038,9 +1352,9 @@ test "an out-of-memory plan leaves residency and window intact (FailingAllocator
     var mirror = GpuTileMirror{};
     defer mirror.deinit(std.testing.allocator);
     _ = try layers.sync(&mirror, .{ .layers = &.{0}, .window = testWindow(0, 0, 2, 2), .side = 2 });
-    try layers.dig(0, 2, 2, TestLayers.empty);
+    try layers.dig(&mirror, 0, 2, 2, TestLayers.empty);
     // Chunk (1, 0) stays in the window: its change must survive every failed plan.
-    try layers.dig(0, 5, 1, TestLayers.empty);
+    try layers.dig(&mirror, 0, 5, 1, TestLayers.empty);
     const changed_chunk = layers.geom.chunkOf(5, 1);
     const window = mirror.window;
     const high_water = mirror.high_water;
@@ -1052,7 +1366,7 @@ test "an out-of-memory plan leaves residency and window intact (FailingAllocator
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = fail_index });
         const result = mirror.plan(failing.allocator(), layers.geom, &layers.stores, &layers.slots, layers.layerChanged(), residency);
         if (result) |sync_plan| {
-            mirror.commit(&sync_plan, layers.geom, &layers.stores, &layers.slots, &layers.changed);
+            _ = mirror.commit(&sync_plan, layers.geom, &layers.stores, &layers.slots, &layers.changed, null);
             try layers.gpu.apply(mirror.spans.items, mirror.values.items);
             break;
         } else |err| {
@@ -1089,11 +1403,42 @@ test "a warmed pan sync allocates nothing (FailingAllocator)" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
     for ([_]Residency{ right, left, right }) |residency| {
         const sync_plan = try mirror.plan(failing.allocator(), layers.geom, &layers.stores, &layers.slots, null, residency);
-        mirror.commit(&sync_plan, layers.geom, &layers.stores, &layers.slots, &layers.changed);
+        _ = mirror.commit(&sync_plan, layers.geom, &layers.stores, &layers.slots, &layers.changed, null);
         try layers.gpu.apply(mirror.spans.items, mirror.values.items);
     }
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
     try layers.expectReadsBack(&mirror);
+}
+
+test "a reserved changed-chunk record allocates nothing (FailingAllocator)" {
+    var layers = try TestLayers.init(8, 8);
+    defer layers.deinit();
+    try layers.mixEveryChunk(0);
+    var mirror = GpuTileMirror{};
+    defer mirror.deinit(std.testing.allocator);
+    _ = try layers.sync(&mirror, .{ .layers = &.{0}, .window = testWindow(0, 0, 2, 2), .side = 2 });
+
+    // One real edit grows the changed-chunk list and plan_edits. Commit clears the
+    // list and keeps both capacities.
+    try layers.write(0, 0, 0, TestLayers.dug);
+    try mirror.reserveChangedChunks(std.testing.allocator, 1);
+    mirror.recordChangedChunk(0, layers.slots[0], 0, 0, 0);
+    const warm = try mirror.plan(std.testing.allocator, layers.geom, &layers.stores, &layers.slots, null, null);
+    _ = mirror.commit(&warm, layers.geom, &layers.stores, &layers.slots, &layers.changed, null);
+    try layers.gpu.apply(mirror.spans.items, mirror.values.items);
+
+    try layers.write(0, 1, 0, 9);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    try mirror.reserveChangedChunks(failing.allocator(), 1);
+    mirror.recordChangedChunk(0, layers.slots[0], 0, 0, 0);
+    try std.testing.expectEqual(@as(usize, 1), mirror.changed_chunks.items.len);
+    try std.testing.expectEqual(layers.geom.chunkOf(1, 0), mirror.changed_chunks.items[0].chunk);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+
+    const sync_plan = try mirror.plan(failing.allocator(), layers.geom, &layers.stores, &layers.slots, null, null);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expect(sync_plan.edits);
+    try std.testing.expectEqual(@as(usize, 1), mirror.plan_edits.items.len);
 }
 
 test "a changed mixed chunk uploads its whole block once and clears its mark; unchanged chunks upload nothing" {
@@ -1108,9 +1453,9 @@ test "a changed mixed chunk uploads its whole block once and clears its mark; un
     for (0..4) |chunk| try std.testing.expect(!layers.stores[0].blockChanged(@intCast(chunk)));
 
     // Several changes in chunk (0, 0), one cell twice: one whole-block upload.
-    try layers.dig(0, 0, 0, TestLayers.dug);
-    try layers.dig(0, 3, 3, 9);
-    try layers.dig(0, 3, 3, TestLayers.empty);
+    try layers.dig(&mirror, 0, 0, 0, TestLayers.dug);
+    try layers.dig(&mirror, 0, 3, 3, 9);
+    try layers.dig(&mirror, 0, 3, 3, TestLayers.empty);
     const block = mirror.slotWords(layers.slots[0])[mirror.toroidalWord(0, 0)];
     const high_water = mirror.high_water;
     const edited = try layers.sync(&mirror, null);
@@ -1128,6 +1473,39 @@ test "a changed mixed chunk uploads its whole block once and clears its mark; un
     try std.testing.expect(!layers.changed[0]);
 }
 
+test "serial and threaded uploads of mixed blocks match" {
+    // 8x8 cells, one layer, four mixed chunks. A 2x2 window at side 2 is one directory
+    // plus four 8-element blocks (37 elements). items_per_range 16 splits a block.
+    var serial_layers = try TestLayers.init(8, 8);
+    defer serial_layers.deinit();
+    var threaded_layers = try TestLayers.init(8, 8);
+    defer threaded_layers.deinit();
+    try serial_layers.mixEveryChunk(0);
+    try threaded_layers.mixEveryChunk(0);
+    var serial_mirror = GpuTileMirror{};
+    defer serial_mirror.deinit(std.testing.allocator);
+    var threaded_mirror = GpuTileMirror{};
+    defer threaded_mirror.deinit(std.testing.allocator);
+    const residency = Residency{ .layers = &.{0}, .window = testWindow(0, 0, 2, 2), .side = 2 };
+
+    const serial_plan = try serial_mirror.plan(std.testing.allocator, serial_layers.geom, &serial_layers.stores, &serial_layers.slots, null, residency);
+    _ = serial_mirror.commit(&serial_plan, serial_layers.geom, &serial_layers.stores, &serial_layers.slots, &serial_layers.changed, null);
+
+    var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 3 });
+    defer threads.deinit();
+    var tuner = AdaptiveWorkTuner.init(.{});
+    const threaded_plan = try threaded_mirror.plan(std.testing.allocator, threaded_layers.geom, &threaded_layers.stores, &threaded_layers.slots, null, residency);
+    _ = threaded_mirror.commit(&threaded_plan, threaded_layers.geom, &threaded_layers.stores, &threaded_layers.slots, &threaded_layers.changed, .{
+        .thread_system = &threads,
+        .tuner = &tuner,
+        .controls = .{ .adaptive = false, .items_per_range = 16 },
+    });
+
+    try std.testing.expectEqual(@as(usize, 37), serial_mirror.values.items.len);
+    try std.testing.expectEqualSlices(TileStoreSpan, serial_mirror.spans.items, threaded_mirror.spans.items);
+    try std.testing.expectEqualSlices(u32, serial_mirror.values.items, threaded_mirror.values.items);
+}
+
 test "a chunk that re-uniforms at a different tile uploads one word and frees its block" {
     var layers = try TestLayers.init(8, 8);
     defer layers.deinit();
@@ -1139,7 +1517,7 @@ test "a chunk that re-uniforms at a different tile uploads one word and frees it
     try std.testing.expectEqual(@as(usize, 0), mirror.block_free.items.len);
 
     // Every cell of chunk (0, 0) to tile 9, neither its fill nor the dug tile.
-    for (0..4) |y| for (0..4) |x| try layers.dig(0, @intCast(x), @intCast(y), 9);
+    for (0..4) |y| for (0..4) |x| try layers.dig(&mirror, 0, @intCast(x), @intCast(y), 9);
     try std.testing.expectEqual(@as(?u16, 9), layers.stores[0].uniformTile(0));
     _ = try layers.sync(&mirror, null);
     try std.testing.expectEqualSlices(TileStoreSpan, &.{.{ .dst_element = directory, .count = 1 }}, mirror.spans.items);
@@ -1156,10 +1534,10 @@ test "changes outside the window upload nothing until the chunk enters, then upl
     defer mirror.deinit(std.testing.allocator);
     _ = try layers.sync(&mirror, .{ .layers = &.{0}, .window = testWindow(0, 0, 2, 1), .side = 2 });
 
-    // Chunks 2 and 3 split outside the window: the flagged layer's sync scans the
-    // window only and uploads nothing; the chunks keep their marks.
-    try layers.dig(0, 9, 1, TestLayers.dug);
-    try layers.dig(0, 13, 2, TestLayers.dug);
+    // Chunks 2 and 3 split outside the window: they are not recorded, so the sync
+    // uploads nothing and the chunks keep their marks.
+    try layers.dig(&mirror, 0, 9, 1, TestLayers.dug);
+    try layers.dig(&mirror, 0, 13, 2, TestLayers.dug);
     try std.testing.expectEqual(@as(usize, 0), (try layers.sync(&mirror, null)).span_count);
     try std.testing.expect(layers.stores[0].blockChanged(2) and layers.stores[0].blockChanged(3));
 

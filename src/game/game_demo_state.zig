@@ -3,6 +3,7 @@
 // Licensed under the MIT License - see LICENSE file for details
 
 const config = @import("../config.zig");
+const logging = @import("../core/logging.zig");
 const math = @import("../core/math.zig");
 const std = @import("std");
 const AudioCommandBuffer = @import("../app/audio.zig").AudioCommandBuffer;
@@ -26,6 +27,7 @@ const EntityId = @import("data_system.zig").EntityId;
 const Faction = @import("data_system.zig").Faction;
 const movement_range_alignment_items = @import("data_system.zig").movement_range_alignment_items;
 const StructuralCommitStats = @import("data_system.zig").StructuralCommitStats;
+const StructuralChange = @import("data_system.zig").StructuralChange;
 const StructuralCommand = @import("data_system.zig").StructuralCommand;
 const SteeringAgent = @import("data_system.zig").SteeringAgent;
 const ai_archetypes = @import("ai_archetypes.zig");
@@ -68,6 +70,9 @@ const render_depth = @import("render_depth.zig");
 const WorldDepth = render_depth.WorldDepth;
 const world_system = @import("world/system.zig");
 const WorldSystem = @import("world/system.zig").WorldSystem;
+const IndexGeometry = @import("systems/spatial_index.zig").IndexGeometry;
+const SpatialIndexConfig = @import("systems/spatial_index.zig").SpatialIndexConfig;
+const cellGrid = @import("systems/spatial_index.zig").cellGrid;
 const c = @import("../platform/sdl.zig").c;
 
 /// Smallest demo patch that still covers dig/nav tests (cells through 7x7).
@@ -363,6 +368,8 @@ pub const GameDemoState = struct {
         const archetype_catalog = try ai_archetypes.load(asset_store, allocator);
         var data = DataSystem.init(allocator);
         errdefer data.deinit();
+        const stagger_grid = cellGrid(IndexGeometry.ofWorld(&world), (SpatialIndexConfig{}).cell_size);
+        try data.setStaggerWorldGrid(world.stagger_world, stagger_grid.cell_size, stagger_grid.cells_x, stagger_grid.cells_y);
         const player = try Player.spawn(&data);
         try data.setCollisionBounds(player.entity, .{ .size = .{ .x = 32, .y = 32 } });
         try data.setCollisionResponse(player.entity, .{ .mode = .solid, .mobility = .dynamic, .restitution = 0 });
@@ -458,6 +465,11 @@ pub const GameDemoState = struct {
         self.allocator.free(self.test_squares);
         self.scene_prep.deinit();
         self.particles.deinit();
+        self.data.releaseStaggerWorld(self.world.stagger_world) catch |err| switch (err) {
+            error.OutOfMemory => {
+                if (comptime logging.enabled(.err)) logging.game.err("stagger world release failed", .{});
+            },
+        };
         self.world.deinit();
         self.pipeline.deinit();
         self.simulation_frame.deinit();
@@ -553,6 +565,7 @@ pub const GameDemoState = struct {
             context.runtime_assets,
             context.interpolation_alpha,
             camera_rect,
+            context.thread_system,
         );
         if (context.debug_overlay_visible) {
             try self.ai_overlay.draw(&self.data, camera_rect, context.renderer, context.text_service);
@@ -878,7 +891,17 @@ fn placeDemoInterestMarkers(world: *WorldSystem) !void {
 
 fn spawnDemoMover(data: *DataSystem, world: *WorldSystem, spec: DemoSpawnSpec, index: usize) !EntityId {
     const entity = if (spec.use_template) blk: {
-        _ = try data.applyStructuralCommands(&[_]StructuralCommand{.{
+        const Created = struct {
+            entity: EntityId = EntityId.invalid,
+            pub fn record(self: *@This(), change: StructuralChange) void {
+                switch (change) {
+                    .entity_created => |entity| self.entity = entity,
+                    else => {},
+                }
+            }
+        };
+        var created: Created = .{};
+        _ = try data.applyStructuralCommandsWithChangeSink(&[_]StructuralCommand{.{
             .create_entity = .{
                 .movement_body = .{
                     .position = spec.position,
@@ -907,9 +930,8 @@ fn spawnDemoMover(data: *DataSystem, world: *WorldSystem, spec: DemoSpawnSpec, i
                 .steering_agent = demoSteeringAgent(spec.size),
                 .faction = spec.faction,
             },
-        }});
-        const post = data.movementBodySliceConst();
-        break :blk post.entities[post.entities.len - 1];
+        }}, &created);
+        break :blk created.entity;
     } else blk: {
         const e = try data.createEntity();
         errdefer data.destroyCreatedEntity(e);
@@ -941,21 +963,26 @@ fn spawnDemoMover(data: *DataSystem, world: *WorldSystem, spec: DemoSpawnSpec, i
         if (spec.perception) |perception| try data.setAiPerception(e, perception);
         if (spec.memory) |memory| try data.setAiMemory(e, memory);
         if (spec.affect) |affect| try data.setAiAffect(e, affect);
+        try placeSpawnedMover(data, world, e);
         break :blk e;
     };
 
-    try placeSpawnedMover(data, world, entity);
+    if (spec.use_template) try placeSpawnedMover(data, world, entity);
     return entity;
 }
 
 /// Places a just-created movement row on its `world_level` (the surface without one): its
 /// render z at that level's base and its scope metadata (cognition tier, the chunk under its
-/// position, that level, not `always_active`). Returns `error.InvalidEntity` for a row with
-/// no movement body.
+/// position, that level, not `always_active`). Commits the cell residue first; the metadata
+/// write omits the phase so the keep path preserves it. Returns `error.InvalidEntity` for a
+/// row with no movement body.
 pub fn placeSpawnedMover(data: *DataSystem, world: *const WorldSystem, entity: EntityId) !void {
     const body = data.movementBodyPtr(entity) orelse return error.InvalidEntity;
     const level = data.worldLevelConst(entity) orelse 0;
     body.snapZ(world.levelBaseZ(level));
+    const stagger_grid = cellGrid(IndexGeometry.ofWorld(world), (SpatialIndexConfig{}).cell_size);
+    try data.setStaggerWorldGrid(world.stagger_world, stagger_grid.cell_size, stagger_grid.cells_x, stagger_grid.cells_y);
+    try data.commitStaggerPhaseForWorld(entity, world.stagger_world);
     try data.setSimulationMetadata(entity, .{
         .tier = .cognition,
         .chunk = world.chunkCoordForWorldPos(body.position_x.*, body.position_y.*),
@@ -1273,6 +1300,85 @@ fn commitStaticPositionsForTest(demo: *GameDemoState, threads: *ThreadSystem, en
 
 const data_test_support = @import("data_system/test_support.zig");
 
+test "a direct stagger spawn that cannot reserve its arrival key leaves no entity or map entry" {
+    var world = WorldSystem{
+        .allocator = std.testing.allocator,
+        .width = 1,
+        .height = 1,
+        .tile_size = 32,
+        .chunk_size_tiles = 1,
+    };
+    defer world.deinit();
+    _ = try world.addLevel(0);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+
+    const spec = DemoSpawnSpec{
+        .position = .{ .x = 1, .y = 1 },
+        .velocity = .{},
+        .size = .{ .x = 16, .y = 16 },
+        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        .depth = .actor,
+        .behavior = .{},
+    };
+    const warm = try data.createEntity();
+    try data.setMovementBody(warm, .{
+        .position = spec.position,
+        .previous_position = spec.position,
+        .velocity = spec.velocity,
+        .speed = spec.speed,
+    });
+    try data.setPrimitiveVisual(warm, .{
+        .size = spec.size,
+        .color = spec.color,
+        .depth = spec.depth,
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        .marker_depth_band = .marker,
+        .marker_length = 0,
+        .marker_depth = 0,
+        .marker_margin = 0,
+    });
+    try data.setAssetReference(warm, demoCharacterAssetReference(0));
+    try data.setCollisionBounds(warm, .{ .size = spec.size });
+    try data.setCollisionResponse(warm, .{ .mode = .bounce, .mobility = .dynamic, .restitution = 1 });
+    try data.setWorldLevel(warm, spec.world_level);
+    try data.setFaction(warm, spec.faction);
+    try data.setAiAgent(warm, spec.behavior.?);
+    try data.setSteeringAgent(warm, demoSteeringAgent(spec.size));
+    try std.testing.expect(try data.destroyEntity(warm));
+
+    const alloc = failing.allocator();
+    try data.movement_bodies.ensureCapacity(alloc, 1);
+    try data.primitive_visuals.ensureCapacity(alloc, 1);
+    try data.asset_refs.ensureCapacity(alloc, 1);
+    try data.collision_bounds.ensureCapacity(alloc, 1);
+    try data.collision_responses.ensureCapacity(alloc, 1);
+    try data.world_levels.ensureCapacity(alloc, 1);
+    try data.factions.ensureCapacity(alloc, 1);
+    try data.ai_agents.ensureCapacity(alloc, 1);
+    try data.steering_agents.ensureCapacity(alloc, 1);
+    // The removal records this row. setMovementBody also reserves two ids before its append.
+    const allow_need = data.collision_allow_records.items.len + 2;
+    if (data.collision_allow_records.capacity < allow_need) {
+        try data.collision_allow_records.ensureTotalCapacity(alloc, allow_need);
+    }
+
+    // Holder slot, then the level origin, then the arrival key.
+    failing.fail_index = failing.alloc_index + 2;
+    try std.testing.expectError(error.OutOfMemory, spawnDemoMover(&data, &world, spec, 0));
+    try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.len());
+    try std.testing.expect(!data.slots.items[0].alive);
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.level_origins.count());
+    try std.testing.expect(data.movement_bodies.level_origins.capacity() > 0);
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.capacity());
+}
+
 test "GameDemoState owns test_squares via its own allocator field, not DataSystem's" {
     var demo = try initDemoForTest(std.testing.allocator);
     defer demo.deinit();
@@ -1558,7 +1664,7 @@ test "demo dig hole drops the player one plane and a ramp climbs back" {
     var demo = try initDemoForTest(std.testing.allocator);
     defer demo.deinit();
 
-    demo.data.facingPtr(demo.player.entity).?.* = .right;
+    try demo.data.setFacing(demo.player.entity, .{ .direction = .right });
     placePlayerInCell(&demo, 3, 3); // stands on (3,3), faces (4,3)
     try traversePlaneForTest(&demo); // seed player_last_cell = (3,3)
     try std.testing.expectEqual(@as(u16, 0), demo.player.current_level);
@@ -1599,7 +1705,7 @@ test "a demo ramp dig is routable from both levels the next step" {
     defer demo.deinit();
 
     // Row 2, whose ramp exit on the surface holds no static body.
-    demo.data.facingPtr(demo.player.entity).?.* = .right;
+    try demo.data.setFacing(demo.player.entity, .{ .direction = .right });
     placePlayerInCell(&demo, 3, 2);
     try traversePlaneForTest(&demo);
 
@@ -1641,7 +1747,7 @@ test "demo dig down drops the player through the dirt plane to the void plane" {
     var demo = try initDemoForTest(std.testing.allocator);
     defer demo.deinit();
 
-    demo.data.facingPtr(demo.player.entity).?.* = .right;
+    try demo.data.setFacing(demo.player.entity, .{ .direction = .right });
     placePlayerInCell(&demo, 3, 3); // stands on (3,3), faces (4,3)
     try traversePlaneForTest(&demo); // seed player_last_cell = (3,3)
 
@@ -2093,9 +2199,9 @@ test "demo structural static obstacle change emits one navigation invalidation e
 
 // Commits one step whose nav reaction runs out of memory: more recorded tile marks than
 // the nav batch storage holds, applied under a failing nav allocator. The same commit
-// destroys a bystander body, swap-removing the steering agent into the bystander's movement
-// row, and places the static box: beside the agent with `move_static`, else where it is
-// parked. Returns the agent's lateral steering component on the next step.
+// destroys a bystander body. The bystander is at rest, so the removal swaps the tail,
+// not the prefix agent. It places the static box beside the agent with `move_static`,
+// else where it is parked. Returns the agent's lateral steering component on the next step.
 fn lateralSteeringAfterNavOutOfMemory(move_static: bool) !f32 {
     var inline_threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
     defer inline_threads.deinit();
@@ -2143,8 +2249,7 @@ fn lateralSteeringAfterNavOutOfMemory(move_static: bool) !f32 {
     nav.allocator = nav_allocator;
     nav.graph.allocator = graph_allocator;
     try std.testing.expectError(error.OutOfMemory, result);
-    // The agent's movement row moved.
-    try std.testing.expect(demo.data.movementBodyDenseIndex(scene.agent).? != agent_row);
+    try std.testing.expectEqual(agent_row, demo.data.movementBodyDenseIndex(scene.agent).?);
 
     const lateral = try lateralSteeringOnce(&demo.pipeline, frame, &demo.data, scene.agent, scene.goal);
     try expectSteeringSeesOwnPosition(&demo.pipeline, &demo.data, scene.agent);

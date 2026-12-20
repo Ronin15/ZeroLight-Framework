@@ -24,10 +24,12 @@ zig build idiom-lint # lint Zig naming, stdlib currency, and unsafe catch unreac
 ```
 
 `zig build idiom-lint` (`tools/lint_idioms.py`, also part of `verify`) checks
-the mechanical subset of `.grok/rules/zig-style.md` and
-`.grok/rules/memory-performance.md` as 13 rules; the script's docstring lists
-exactly what it enforces. Rule 13 gates `ThreadSystem`'s fixed-shape dispatch
-options (`.grok/rules/tests-benchmarks.md`): production code outside
+the mechanical subset of `.cursor/rules/zig-style.mdc` and
+`.cursor/rules/memory-performance.mdc` as 14 rules; the script's docstring lists
+exactly what it enforces. Rule 14 rejects a direct `std.log` call and a
+`std.debug.print` outside `src/benchmarks/` (`.cursor/rules/zig-style.mdc`
+§ Logging). Rule 13 gates `ThreadSystem`'s fixed-shape dispatch
+options (`.cursor/rules/tests-benchmarks.mdc`): production code outside
 `thread_system.zig`, tests, test-only helpers, and benches may only forward a
 stage config's own controls (`docs/architecture.md` § Thread System). It runs a
 self-check of must-hit and must-pass cases before the scan. `catch unreachable` and `orelse unreachable` are allowed only on
@@ -62,7 +64,7 @@ the binary. The asset root is a relative, traversal-safe path (default
 ## Release Modes
 
 The default optimize mode is `Debug`. Release modes (when to use them:
-`.grok/rules/build-validation.md`):
+`.cursor/rules/build-validation.mdc`):
 
 ```sh
 zig build --release=safe
@@ -76,7 +78,7 @@ not download SDL again unless a required package is missing and Zig fetching is
 enabled by the current `--fetch` mode.
 
 **Packaged builds ship `ReleaseFast`** (no safety checks; why reserves need
-proofs: `.grok/rules/memory-performance.md`).
+proofs: `.cursor/rules/memory-performance.mdc`).
 
 CPU floor: every optimize mode, Debug included, defaults to the shipped CPU
 minimum, `x86_64_v2` (SSE4.2, POPCNT) on x86-64, `apple_m1` on macOS arm64,
@@ -95,7 +97,7 @@ libc/libm symbols, while non-LTO ReleaseFast links and emits its PDB). Debug,
 ReleaseSafe, and ReleaseSmall leave LTO off.
 
 **Release gate:** a multi-hour `--release=safe` soak precedes every ReleaseFast
-release candidate (`.grok/rules/build-validation.md`).
+release candidate (`.cursor/rules/build-validation.mdc`).
 
 ## Build Options
 
@@ -190,8 +192,8 @@ zig build -Dgpu-debug=true
 
 Runtime diagnostics use Zig `std.log` filtering. The default `auto` level is:
 
-- **Debug** and **ReleaseSafe** → `debug` (full diagnostics + 60s runtime perf
-  dumps from `runtime_perf_log`)
+- **Debug** and **ReleaseSafe** → `debug` (full diagnostics). The 60s runtime
+  perf dump is an `info` line, so `-Dlog-level=info` keeps it.
 - **ReleaseFast** / **ReleaseSmall** → `warn` (ship/package; runtime perf is
   fully compiled out)
 
@@ -200,13 +202,13 @@ safety, behavior and unit work. Not the authority for scale timing.
 
 **Soaks and stage ranking:** ReleaseSafe — `zig build run -Doptimize=ReleaseSafe`,
 one 60s dump after load when you want a stage ranking (diagnostic trend data,
-not a perf claim; `.grok/rules/tests-benchmarks.md`). Longer compile; usage
-limits are in `.grok/rules/build-validation.md`.
+not a perf claim; `.cursor/rules/tests-benchmarks.mdc`). Longer compile; usage
+limits are in `.cursor/rules/build-validation.mdc`.
 
 **Ship:** ReleaseFast packages (runtime perf fully compiled out).
 
 The dump's batch stages (`runtime_perf_log.BatchStage`) are the per-step load
-stages plus each change path's cost driver (`.grok/rules/threading.md`); every
+stages plus each change path's cost driver (`.cursor/rules/threading.mdc`); every
 other stage is bench-only (`--details`):
 
 - per-step load: `spatial_index_build`, `perception`, `ai_separation`,
@@ -254,10 +256,12 @@ add raw art to pack; until then the runtime ships the registered sidecars in
 `docs/atlas-asset-workflow.md` for the full filename-driven workflow, order
 manifests, and art-swap steps.
 
-Atlas packing, source-art export, and placeholder generation require Python 3
-and Pillow (`pip install pillow`). Runtime atlas lint reads registered PNG/JSON
-sidecars directly; it only needs Pillow when `source_assets/` is present and the
-source-to-runtime comparison invokes the packer.
+Atlas packing, source-art export, and placeholder generation require Python
+3.10 or later and Pillow (`pip install pillow`). Runtime atlas lint reads
+registered PNG/JSON sidecars directly; it only needs Pillow when
+`source_assets/` is present and the source-to-runtime comparison invokes
+the packer. That packer uses `zip(..., strict=True)`, so `zig build verify`
+needs Python 3.10 or later whenever `source_assets/` is present.
 
 Common commands:
 
@@ -323,11 +327,11 @@ tests whose names contain the text; names carry their module path, so
 that matches nothing compiles an empty stub and does not type-check the suite.
 `zig build test-compile` type-checks the test root and does not run it; pass
 no filter when the whole root must compile. Test rules:
-`.grok/rules/tests-benchmarks.md`.
+`.cursor/rules/tests-benchmarks.mdc`.
 
 ## Validation Cadence
 
-The cadence (which step when) is `.grok/rules/build-validation.md`.
+The cadence (which step when) is `.cursor/rules/build-validation.mdc`.
 `zig build verify` runs compile coverage, unit tests, shader compilation, atlas
 lint, idiom lint, and a `zig fmt --check` over `build.zig`, `build.zig.zon`, and
 `src/` (files edited outside the format hook fail here; `zig build fmt` fixes
@@ -342,7 +346,7 @@ zig build test --summary all -Dsanitize-thread=true
 
 Slice work uses the first command, on the new test, at the small fixture
 that test already uses. The unfiltered command is the branch commit
-(`.grok/rules/build-validation.md`).
+(`.cursor/rules/build-validation.mdc`).
 
 `-Dsanitize-thread=true` builds the unit-test and bench artifacts with
 ThreadSanitizer and forces the LLVM backend on them (the self-hosted backend
@@ -359,11 +363,11 @@ by one; the first report halts the run (exit 66) and fails the step. The value
 is always set, so a changed `TSAN_OPTIONS` reruns a cached passing run.
 A sanitizing build reconfigures on every invocation (configure cache:
 [Windows SDL Packages](#windows-sdl-packages)). No suppressions ship
-(`.grok/rules/threading.md`).
+(`.cursor/rules/threading.mdc`).
 
 The full suite takes about 3 minutes under TSan (x86_64 Linux, Debug), and
 the option is not part of `verify`. When it runs:
-`.grok/rules/build-validation.md`.
+`.cursor/rules/build-validation.mdc`.
 
 ## Profiling
 
@@ -384,7 +388,7 @@ Read the stage's own inclusive line in `callgrind_annotate --inclusive=yes`,
 not the program total, which includes process startup. It answers which
 functions execute the instructions and how often each is called; it does not
 answer wall time or threading (valgrind runs one thread at a time, so profile
-serial cases), SIMD or inlining choices (`.grok/rules/memory-performance.md`
+serial cases), SIMD or inlining choices (`.cursor/rules/memory-performance.mdc`
 § SIMD and core math), or cache stalls. Callgrind runs about 25× slower than the plain
 binary, so use low entity counts only: about 256 to 1,024 items, one warmup,
 one iteration.
@@ -396,7 +400,7 @@ valgrind's `--dump-instr=yes`, which `-Dcallgrind` does not pass: run valgrind o
 the bench binary directly for it.
 
 On macOS, `-Dcallgrind` is refused. A wall-time profile or a debugger session
-uses the connected `natprof` MCP. `search_tool` returns its schema.
+uses the connected `natprof` MCP. `GetDynamicTools` returns its schema.
 `launch_session` starts the Debug bench binary; `record`, then `record_status`
 until it reports done, then `hotspots`, is the profile. `debug` runs one lldb
 command on that session. `backtrace_all` freezes the process. `hotspots` is
@@ -444,14 +448,14 @@ an earlier case's configuration reports `same shape as <case>`, untimed and out
 of the best-control pick; the clamp case is always timed. Groups that time an edit and its revert (terrain edits, nav
 batch, nav dig and update toggles, connectivity toggles) run each half on its
 own tuner set, so each tuner takes one sample per step as production does
-(`.grok/rules/threading.md`); reported shapes and settle checks follow each
+(`.cursor/rules/threading.mdc`); reported shapes and settle checks follow each
 set's own half. A group runs its own `item_counts` list; the processor and
 render-prep groups share `suite.event_scale_counts` (1,024, 4,096, and 10,000).
 `--items N` runs one config of any group.
 
 Each group's doc comment, beside its `BenchmarkGroup` in `src/benchmarks/`, is
 the full statement of its fixture, what one sample times, its item code, its pass
-shape, and its `--details` fields (`.grok/rules/tests-benchmarks.md`); the
+shape, and its `--details` fields (`.cursor/rules/tests-benchmarks.mdc`); the
 index below names each group and its file. An item code packs a config's fields in
 decimal, most significant first, and the report header prints the group's layout
 (`suite.ItemCode`).
@@ -498,7 +502,9 @@ simulated state. `world-gate` has a tuned case, fixed controls, a dispatch check
 `interleaved` shape (non-AI, dormant, and gated rows across two levels), and a
 `scattered` / `scattered-sorted` pair: the identical gated rows on two levels, in
 seeded random store order against `(level, chunk)` order, measuring what store
-order costs the per-row terrain reads (reported, not asserted).
+order costs the per-row terrain reads (reported, not asserted). `wide-scattered` /
+`wide-scattered-sorted` is that pair on a 4096-tile side with one mixed chunk per
+body (128KB, 512KB, and 2MB of bit blocks).
 
 Reading results:
 
@@ -518,7 +524,7 @@ Reading results:
   a 4-lane normalize at 790 Ir against 90 for one scalar normalize. A serial gap
   after an off-main or SIMD landing is therefore expected; whether it is a
   verdict or a control's gap depends on which path the tuned case reports as
-  production at that size (`.grok/rules/tests-benchmarks.md` § Benchmarks).
+  production at that size (`.cursor/rules/tests-benchmarks.mdc` § Benchmarks).
 - `worker_threads` is `active/available` background workers, excluding the main
   thread (which also processes ranges). `0/10` means adaptive stayed inline; it
   can still trail `serial-direct` in tiny ReleaseFast movement workloads because
@@ -553,7 +559,7 @@ Reading results:
   fixture. A tuner that fails to settle shows its probing phase and candidate: an adaptive coverage
   failure, not a clean timing; a tuned case with `settled=no` is printed
   `not judged, rerun with more warmup` and is never judged
-  (`.grok/rules/tests-benchmarks.md`). The summary leads with `adaptive settled=...`. Inline batches do not reset tuner state for later processors.
+  (`.cursor/rules/tests-benchmarks.mdc`). The summary leads with `adaptive settled=...`. Inline batches do not reset tuner state for later processors.
 - Multi-stage systems are read per stage: a primary batch may thread while a
   secondary stays `inline`. Pathfinding's request preparation can use SIMD lane
   batches while the A* solve stage owns its own tuner and row.
@@ -583,11 +589,13 @@ Group index (files under `src/benchmarks/`):
   `steering-static-change`, `steering-static-dense`.
 - `spatial_index.zig`: `spatial_index`, `-shape`, `-query`; the shared neighbor
   index.
-- `scope.zig`: `scope-cognition`; the think set.
-- `ai.zig`: `ai`, `ai-cell-ordered`. `ai_memory.zig`: `ai-memory`, `-shuffled`,
-  `-sparse`. `affect.zig`: `ai-affect`, `ai-affect-shuffled`.
+- `scope.zig`: `scope-cognition` (`spread`, `dense_chunk`, `interleaved_runs`);
+  the think set. `far_sim.zig`: `far-sim`; think rows against population and
+  world extent, with the index and movement counts beside them.
+- `ai.zig`: `ai`. `ai_memory.zig`: `ai-memory`, `-shuffled`,
+  `-perception-shuffled`, `-sparse`. `affect.zig`: `ai-affect`, `ai-affect-shuffled`.
   `perception.zig`: `perception`, `-los-dense`, `-scattered-dense-index`,
-  `-cell-ordered`, `perception-crowd`.
+  `perception-crowd`.
 - `production_step.zig`: `production-step`, the production fixed step.
   `world_create.zig`: `world-create`. `world_gate.zig`: `world-gate`.
 - `render_prep.zig`: `render-prep`. `render_game_prep.zig`: `render-game-prep`,
@@ -615,7 +623,7 @@ Group index (files under `src/benchmarks/`):
   its figure, never skips.
 
 Shared harness pieces live once, each in its owning file; a group declares its
-label and formatter in its definition (`.grok/rules/tests-benchmarks.md`).
+label and formatter in its definition (`.cursor/rules/tests-benchmarks.mdc`).
 `suite.zig` owns options, cases, item codes, labels, stage shapes, and
 reporting, including `suite.Warmup` (a case's warmup and adaptive settle loop)
 and `suite.DetailLines` (a case's extra report lines, printed under its row by
@@ -628,7 +636,7 @@ run under `zig build test`; no group file is called from a test, and fixture
 correctness rests on the asserts that fire in a real bench run.
 
 Optional arguments narrow or scale the run. Day-to-day runs target a group
-(`.grok/rules/tests-benchmarks.md`); the full-suite forms (bare `zig build bench`,
+(`.cursor/rules/tests-benchmarks.mdc`); the full-suite forms (bare `zig build bench`,
 bare `--details`) are for requested sweeps:
 
 ```sh

@@ -228,59 +228,139 @@ const GrowthCopySegments = struct {
     }
 };
 
+/// One run of merged upload values. `from_new` reads the new batch at `src_element`;
+/// otherwise the old pending values. `value_at` is the run's place in the merged stream.
+pub const TileUploadOp = struct {
+    count: u32,
+    from_new: bool,
+    src_element: u32,
+    value_at: u32 = 0,
+};
+
+/// Folds two sorted, disjoint upload batches into spans and value ops, emitting no bytes.
+/// A new span covering an old one drops the old. A new span inside an old one is a head,
+/// the new values, and a tail under the old span. `out_spans` holds `old + new` unused
+/// slots and `out_ops` holds `old + 2 * new`. Returns the merged element count.
+pub fn planTileStoreMerge(
+    old_spans: []const TileStoreSpan,
+    new_spans: []const TileStoreSpan,
+    out_spans: *std.ArrayList(TileStoreSpan),
+    out_ops: *std.ArrayList(TileUploadOp),
+) usize {
+    std.debug.assert(out_spans.capacity - out_spans.items.len >= old_spans.len + new_spans.len);
+    std.debug.assert(out_ops.capacity - out_ops.items.len >= old_spans.len + 2 * new_spans.len);
+    var old_index: usize = 0;
+    var new_index: usize = 0;
+    var old_value: u32 = 0;
+    var new_value: u32 = 0;
+    var out_at: u32 = 0;
+    var open = false;
+    var open_dst: u32 = 0;
+    var open_count: u32 = 0;
+    var open_span_dst: u32 = 0;
+    var open_span_count: u32 = 0;
+    while (open or old_index < old_spans.len or new_index < new_spans.len) {
+        if (!open and old_index < old_spans.len) {
+            const old = old_spans[old_index];
+            open = true;
+            open_dst = old.dst_element;
+            open_count = old.count;
+            open_span_dst = old.dst_element;
+            open_span_count = old.count;
+            old_index += 1;
+        }
+        if (new_index == new_spans.len) {
+            std.debug.assert(open);
+            appendUploadOp(out_ops, false, old_value, open_count, &out_at);
+            old_value += open_count;
+            appendUploadSpan(out_spans, open_span_dst, open_span_count);
+            open = false;
+            continue;
+        }
+        const new = new_spans[new_index];
+        if (!open) {
+            appendUploadSpan(out_spans, new.dst_element, new.count);
+            appendUploadOp(out_ops, true, new_value, new.count, &out_at);
+            new_value += new.count;
+            new_index += 1;
+            continue;
+        }
+        const open_end: u64 = @as(u64, open_dst) + open_count;
+        if (open_end <= new.dst_element) {
+            appendUploadOp(out_ops, false, old_value, open_count, &out_at);
+            old_value += open_count;
+            appendUploadSpan(out_spans, open_span_dst, open_span_count);
+            open = false;
+            continue;
+        }
+        if (new.end() <= open_dst) {
+            appendUploadSpan(out_spans, new.dst_element, new.count);
+            appendUploadOp(out_ops, true, new_value, new.count, &out_at);
+            new_value += new.count;
+            new_index += 1;
+            continue;
+        }
+        const span_end: u64 = @as(u64, open_span_dst) + open_span_count;
+        if (new.dst_element <= open_span_dst and span_end <= new.end() and open_dst == open_span_dst) {
+            old_value += open_span_count;
+            open = false;
+            continue;
+        }
+        std.debug.assert(@as(u64, open_dst) <= new.dst_element and new.end() <= open_end);
+        const head: u32 = new.dst_element - open_dst;
+        appendUploadOp(out_ops, false, old_value, head, &out_at);
+        appendUploadOp(out_ops, true, new_value, new.count, &out_at);
+        const consumed: u32 = @intCast(@as(u64, head) + new.count);
+        old_value += consumed;
+        new_value += new.count;
+        new_index += 1;
+        // A span end fits `u32`: both ends are element offsets inside the store.
+        open_dst = @intCast(new.end());
+        open_count -= consumed;
+        if (open_count == 0) {
+            appendUploadSpan(out_spans, open_span_dst, open_span_count);
+            open = false;
+        }
+    }
+    return out_at;
+}
+
+fn appendUploadOp(out_ops: *std.ArrayList(TileUploadOp), from_new: bool, src: u32, count: u32, out_at: *u32) void {
+    if (count == 0) return;
+    out_ops.appendAssumeCapacity(.{
+        .count = count,
+        .from_new = from_new,
+        .src_element = src,
+        .value_at = out_at.*,
+    });
+    out_at.* += count;
+}
+
+fn appendUploadSpan(out_spans: *std.ArrayList(TileStoreSpan), dst: u32, count: u32) void {
+    if (count == 0) return;
+    out_spans.appendAssumeCapacity(.{ .dst_element = dst, .count = count });
+}
+
 /// Folds a new batch into a store's batch still pending from a skipped frame. Both
 /// are sorted and disjoint, and any old and new span are disjoint or nested: a new
-/// span covering an old one replaces it, and a new span inside an old one patches
-/// the old span's values in place. `out_*` must hold both batches.
+/// span covering an old one replaces it, and a new span inside an old one is a head,
+/// the new values, and a tail of the old span. `out_spans` and `out_ops` must hold
+/// the planner's bounds; `out_values` must hold both batches' values.
 fn mergeTileStoreSpans(
     old_spans: []const TileStoreSpan,
-    old_values: []u32,
+    old_values: []const u32,
     new_spans: []const TileStoreSpan,
     new_values: []const u32,
     out_spans: *std.ArrayList(TileStoreSpan),
     out_values: *std.ArrayList(u32),
+    out_ops: *std.ArrayList(TileUploadOp),
 ) void {
-    std.debug.assert(out_spans.capacity - out_spans.items.len >= old_spans.len + new_spans.len);
     std.debug.assert(out_values.capacity - out_values.items.len >= old_values.len + new_values.len);
-    var old_index: usize = 0;
-    var old_value: usize = 0;
-    var new_index: usize = 0;
-    var new_value: usize = 0;
-    while (old_index < old_spans.len or new_index < new_spans.len) {
-        const take_old = if (new_index == new_spans.len)
-            true
-        else if (old_index == old_spans.len)
-            false
-        else blk: {
-            const old = old_spans[old_index];
-            const new = new_spans[new_index];
-            if (old.end() <= new.dst_element) break :blk true;
-            if (new.end() <= old.dst_element) break :blk false;
-            if (new.dst_element <= old.dst_element and old.end() <= new.end()) {
-                old_value += old.count;
-                old_index += 1;
-                continue;
-            }
-            std.debug.assert(old.dst_element <= new.dst_element and new.end() <= old.end());
-            const patch_start = old_value + (new.dst_element - old.dst_element);
-            @memcpy(old_values[patch_start..][0..new.count], new_values[new_value..][0..new.count]);
-            new_value += new.count;
-            new_index += 1;
-            continue;
-        };
-        if (take_old) {
-            const old = old_spans[old_index];
-            out_spans.appendAssumeCapacity(old);
-            out_values.appendSliceAssumeCapacity(old_values[old_value..][0..old.count]);
-            old_value += old.count;
-            old_index += 1;
-        } else {
-            const new = new_spans[new_index];
-            out_spans.appendAssumeCapacity(new);
-            out_values.appendSliceAssumeCapacity(new_values[new_value..][0..new.count]);
-            new_value += new.count;
-            new_index += 1;
-        }
+    out_ops.clearRetainingCapacity();
+    _ = planTileStoreMerge(old_spans, new_spans, out_spans, out_ops);
+    for (out_ops.items) |op| {
+        const src = if (op.from_new) new_values else old_values;
+        out_values.appendSliceAssumeCapacity(src[op.src_element..][0..op.count]);
     }
 }
 
@@ -439,6 +519,8 @@ pub const Renderer = struct {
     // Grow-only scratch for folding a new batch into one carried from a skipped frame.
     tile_merge_spans: std.ArrayList(TileStoreSpan) = .empty,
     tile_merge_values: std.ArrayList(u32) = .empty,
+    // Ops for the packed merge (`mergeTileStoreSpans`). The game sync plans into the mirror.
+    tile_merge_ops: std.ArrayList(TileUploadOp) = .empty,
     // Pooled transfer buffer holding every store's pending values for one copy pass.
     tile_upload_transfer: ?*c.SDL_GPUTransferBuffer = null,
     tile_upload_transfer_byte_size: u32 = 0,
@@ -450,6 +532,8 @@ pub const Renderer = struct {
     static_stream_growth_logged: bool = false,
     // The first growth of the dynamic batch streams past their reservation warns once.
     batch_stream_growth_logged: bool = false,
+    // The first zero-size acquire warns; later ones do not format.
+    zero_size_swapchain_warned: bool = false,
     batch: sprite_batch.SpriteBatch,
     white_texture: TextureId = TextureId.invalid,
     first_free_texture_slot: ?u32 = null,
@@ -562,6 +646,7 @@ pub const Renderer = struct {
         self.tile_store_free.deinit(self.allocator);
         self.tile_merge_spans.deinit(self.allocator);
         self.tile_merge_values.deinit(self.allocator);
+        self.tile_merge_ops.deinit(self.allocator);
         if (self.tile_upload_transfer) |transfer| {
             c.SDL_ReleaseGPUTransferBuffer(self.device, transfer);
             self.tile_upload_transfer = null;
@@ -710,6 +795,12 @@ pub const Renderer = struct {
         try self.static_groups.ensureTotalCapacity(self.allocator, self.static_groups.items.len + 1);
         try self.tilemap_window_layers.ensureTotalCapacity(self.allocator, self.tilemap_window_layers.items.len + 1);
         const window_slot = std.math.cast(u32, self.tilemap_window_layers.items.len) orelse return error.StaticGeometryTooLarge;
+        // One cycle is nondecreasing. `beginStaticGeometry` cleared the list, so
+        // the first span has no previous order.
+        if (self.static_groups.items.len != 0) {
+            const previous = self.static_groups.items[self.static_groups.items.len - 1].order;
+            std.debug.assert(previous.lessOrEqual(order));
+        }
         self.static_positions.appendSliceAssumeCapacity(vertices.positions);
         self.static_uvs.appendSliceAssumeCapacity(vertices.uvs);
         self.static_colors.appendSliceAssumeCapacity(vertices.colors);
@@ -812,11 +903,7 @@ pub const Renderer = struct {
         swapchain_acquired = true;
 
         if (width == 0 or height == 0) {
-            if (recovery) {
-                log.warn("acquired SDL_GPU swapchain texture with invalid size {}x{} during recovery; submitting empty frame", .{ width, height });
-            } else {
-                log.warn("acquired SDL_GPU swapchain texture with invalid size {}x{}; submitting empty frame", .{ width, height });
-            }
+            noteZeroSizeSwapchain(&self.zero_size_swapchain_warned, recovery, width, height);
             if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) {
                 command_buffer_finished = true;
                 return sdlError("SDL_SubmitGPUCommandBuffer");
@@ -835,6 +922,22 @@ pub const Renderer = struct {
         };
     }
 
+    fn noteZeroSizeSwapchain(warned: *bool, recovery: bool, width: u32, height: u32) void {
+        if (warned.*) {
+            return;
+        } else {
+            @branchHint(.cold);
+            warned.* = true;
+            if (comptime logging.enabled(.warn)) {
+                if (recovery) {
+                    log.warn("acquired SDL_GPU swapchain texture with invalid size {}x{} during recovery; submitting empty frame", .{ width, height });
+                } else {
+                    log.warn("acquired SDL_GPU swapchain texture with invalid size {}x{}; submitting empty frame", .{ width, height });
+                }
+            }
+        }
+    }
+
     /// Retires every tile store no owner claimed since the previous `endFrame`
     /// (`claimTileStore`), then prepares, uploads, and draws the frame.
     pub fn endFrame(self: *Renderer, thread_system: *ThreadSystem) !FrameResult {
@@ -849,8 +952,9 @@ pub const Renderer = struct {
             error.InvalidDrawableSize => return .skipped_no_swapchain,
             else => return err,
         };
-        // Sorting, texture metadata snapshots, and optional worker vertex prep
-        // happen before acquiring the swapchain to keep the acquired window short.
+        // The draw-list merge, texture metadata snapshots, and optional worker
+        // vertex prep happen before acquiring the swapchain to keep the acquired
+        // window short.
         try self.prepareFrameCommands(thread_system);
         // Unified draw list: retained static spans + dynamic groups, ordered and
         // coalesced. Rebuilt every frame because the dynamic groups change; the
@@ -1214,6 +1318,7 @@ pub const Renderer = struct {
         if (store.pending_spans.items.len > 0) {
             try self.tile_merge_spans.ensureTotalCapacity(self.allocator, store.pending_spans.items.len + span_count);
             try self.tile_merge_values.ensureTotalCapacity(self.allocator, store.pending_values.items.len + value_count);
+            try self.tile_merge_ops.ensureTotalCapacity(self.allocator, store.pending_spans.items.len + 2 * span_count);
         }
         if (required_elements > store.element_capacity) try self.growTileStore(store, required_elements);
     }
@@ -1247,7 +1352,44 @@ pub const Renderer = struct {
             values,
             &self.tile_merge_spans,
             &self.tile_merge_values,
+            &self.tile_merge_ops,
         );
+        std.mem.swap(std.ArrayList(TileStoreSpan), &store.pending_spans, &self.tile_merge_spans);
+        std.mem.swap(std.ArrayList(u32), &store.pending_values, &self.tile_merge_values);
+    }
+
+    /// The store's pending upload, or null when it has none. The slices stay valid until
+    /// the next queue, adopt, or install.
+    pub fn pendingTileUpload(self: *const Renderer, id: TileDataId) ?struct { spans: []const TileStoreSpan, values: []const u32 } {
+        const store = self.tileStore(id) orelse return null;
+        if (store.pending_spans.items.len == 0) return null;
+        return .{ .spans = store.pending_spans.items, .values = store.pending_values.items };
+    }
+
+    /// Adopts a filled upload whose pending batch is empty: appends `spans` and swaps
+    /// `values` with the store's pending values. Both lists were reserved by the same
+    /// allocator, and each owner frees the buffer it holds after the swap.
+    pub fn adoptFilledUpload(self: *Renderer, id: TileDataId, spans: []const TileStoreSpan, values: *std.ArrayList(u32)) void {
+        const store = self.tileStore(id).?;
+        std.debug.assert(store.pending_spans.items.len == 0);
+        std.debug.assert(gpu_buffer.storageSpansValid(spans, values.items.len, store.element_capacity));
+        std.debug.assert(store.pending_spans.unusedCapacitySlice().len >= spans.len);
+        store.pending_spans.appendSliceAssumeCapacity(spans);
+        std.mem.swap(std.ArrayList(u32), &store.pending_values, values);
+    }
+
+    /// Clears the carried-merge scratch and returns its reserved value window. The caller
+    /// writes a prefix and sets `tile_merge_values`'s length to that prefix.
+    pub fn prepareCarriedTileMerge(self: *Renderer) []u32 {
+        self.tile_merge_spans.clearRetainingCapacity();
+        self.tile_merge_values.clearRetainingCapacity();
+        return self.tile_merge_values.unusedCapacitySlice();
+    }
+
+    /// Swaps the filled carried merge into the store's pending batch.
+    pub fn installCarriedTileMerge(self: *Renderer, id: TileDataId) void {
+        const store = self.tileStore(id).?;
+        std.debug.assert(gpu_buffer.storageSpansValid(self.tile_merge_spans.items, self.tile_merge_values.items.len, store.element_capacity));
         std.mem.swap(std.ArrayList(TileStoreSpan), &store.pending_spans, &self.tile_merge_spans);
         std.mem.swap(std.ArrayList(u32), &store.pending_values, &self.tile_merge_values);
     }
@@ -1738,16 +1880,6 @@ pub const Renderer = struct {
     }
 };
 
-// Stable comparator for the unified draw list: by render order only, so equal
-// orders keep append order (static spans are appended before dynamic groups,
-// preserving the prior world-before-dynamic tie-break at the same depth).
-fn drawGroupOrderLessThan(_: void, a: DrawGroup, b: DrawGroup) bool {
-    const a_domain = @backingInt(a.order.domain);
-    const b_domain = @backingInt(b.order.domain);
-    if (a_domain != b_domain) return a_domain < b_domain;
-    return a.order.depth < b.order.depth;
-}
-
 // Coalesces adjacent draw groups sharing source, texture, and presentation that
 // are contiguous in their buffer. Compacts in place; returns the new length.
 fn coalesceDrawList(items: []DrawGroup) usize {
@@ -1773,8 +1905,10 @@ fn coalesceDrawList(items: []DrawGroup) usize {
     return write + 1;
 }
 
-// Builds the per-frame unified draw list from retained static spans and dynamic
-// groups: append (static first), stable-sort by order, then coalesce.
+/// Merges two nondecreasing draw streams into `out`: static spans and dynamic
+/// groups. Equal orders emit static (`RenderOrder.lessOrEqual`). Coalesces in
+/// place afterward. Does not sort. Clears, reserves the sum, then writes with
+/// `appendAssumeCapacity`.
 pub fn mergeDrawList(
     out: *std.ArrayList(DrawGroup),
     allocator: std.mem.Allocator,
@@ -1783,12 +1917,24 @@ pub fn mergeDrawList(
 ) !void {
     out.clearRetainingCapacity();
     try out.ensureTotalCapacity(allocator, static_groups.len + dynamic_groups.len);
-    out.appendSliceAssumeCapacity(static_groups);
-    out.appendSliceAssumeCapacity(dynamic_groups);
-    // Stability is load-bearing: static groups are appended first so that at equal
-    // order they draw before dynamic (world/dense under sparse/entities). Do not
-    // swap to an unstable sort without restoring that tie-break another way.
-    std.mem.sort(DrawGroup, out.items, {}, drawGroupOrderLessThan);
+    // Each step copies one group and branches on order, so this stays scalar.
+    var static_index: usize = 0;
+    var dynamic_index: usize = 0;
+    while (static_index < static_groups.len and dynamic_index < dynamic_groups.len) {
+        if (static_groups[static_index].order.lessOrEqual(dynamic_groups[dynamic_index].order)) {
+            out.appendAssumeCapacity(static_groups[static_index]);
+            static_index += 1;
+        } else {
+            out.appendAssumeCapacity(dynamic_groups[dynamic_index]);
+            dynamic_index += 1;
+        }
+    }
+    while (static_index < static_groups.len) : (static_index += 1) {
+        out.appendAssumeCapacity(static_groups[static_index]);
+    }
+    while (dynamic_index < dynamic_groups.len) : (dynamic_index += 1) {
+        out.appendAssumeCapacity(dynamic_groups[dynamic_index]);
+    }
     out.items.len = coalesceDrawList(out.items);
 }
 
@@ -2071,6 +2217,22 @@ test "null swapchain texture preserves skipped no swapchain result path" {
     try std.testing.expectEqual(FrameResult.skipped_no_swapchain, FrameResult.skipped_no_swapchain);
 }
 
+test "a repeated zero-size swapchain warns once" {
+    const previous_log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = previous_log_level;
+
+    var warned = false;
+    try std.testing.expect(!warned);
+    Renderer.noteZeroSizeSwapchain(&warned, false, 0, 480);
+    try std.testing.expect(warned);
+    Renderer.noteZeroSizeSwapchain(&warned, true, 0, 0);
+    try std.testing.expect(warned);
+    warned = false;
+    Renderer.noteZeroSizeSwapchain(&warned, true, 640, 0);
+    try std.testing.expect(warned);
+}
+
 test "frame uniforms transform logical coordinates after acquisition" {
     const presentation = try resolution.computePresentation(
         .{},
@@ -2253,32 +2415,31 @@ test "draw list keeps non-contiguous spans separate" {
     try std.testing.expectEqual(@as(usize, 2), list.items.len);
 }
 
-test "mergeDrawList sorts unsorted underground dense layers back to front" {
+test "draw list merge keeps a descending dynamic run in submission order" {
     const allocator = std.testing.allocator;
     var list: std.ArrayList(DrawGroup) = .empty;
     defer list.deinit(allocator);
 
-    // `submitStaticDenseGeometry` appends in dense-layer index order (surface
-    // grass first), which is not ascending by render depth. The merge must sort
-    // so dirt_dark draws first and grass last.
-    var grass = testDrawGroup(.static, 0, .world, RenderOrder.world(-2), 0, 6);
-    grass.material = .tilemap;
-    var dirt = testDrawGroup(.static, 0, .world, RenderOrder.world(-18), 6, 6);
-    dirt.material = .tilemap;
-    var dirt_dark = testDrawGroup(.static, 0, .world, RenderOrder.world(-34), 12, 6);
-    dirt_dark.material = .tilemap;
-    const static_groups = [_]DrawGroup{ grass, dirt, dirt_dark };
+    // One static group at depth 1, then a dynamic run at 2 then 0. A sort would
+    // emit 0, 1, 2; the merge copies the dynamic run as submitted.
+    const static_groups = [_]DrawGroup{
+        testDrawGroup(.static, 0, .world, RenderOrder.world(1), 0, 6),
+    };
+    // Non-contiguous vertices so coalesce leaves both dynamic groups in place.
     const dynamic_groups = [_]DrawGroup{
-        testDrawGroup(.dynamic, 1, .world, RenderOrder.world(-1), 0, 6),
+        testDrawGroup(.dynamic, 1, .world, RenderOrder.world(2), 0, 6),
+        testDrawGroup(.dynamic, 1, .world, RenderOrder.world(0), 12, 6),
     };
 
     try mergeDrawList(&list, allocator, &static_groups, &dynamic_groups);
 
-    try std.testing.expectEqual(@as(usize, 4), list.items.len);
-    try std.testing.expectEqual(@as(i32, -34), list.items[0].order.depth);
-    try std.testing.expectEqual(@as(i32, -18), list.items[1].order.depth);
-    try std.testing.expectEqual(@as(i32, -2), list.items[2].order.depth);
-    try std.testing.expectEqual(@as(i32, -1), list.items[3].order.depth);
+    try std.testing.expectEqual(@as(usize, 3), list.items.len);
+    try std.testing.expectEqual(@as(i32, 1), list.items[0].order.depth);
+    try std.testing.expectEqual(DrawSource.static, list.items[0].source);
+    try std.testing.expectEqual(@as(i32, 2), list.items[1].order.depth);
+    try std.testing.expectEqual(DrawSource.dynamic, list.items[1].source);
+    try std.testing.expectEqual(@as(i32, 0), list.items[2].order.depth);
+    try std.testing.expectEqual(DrawSource.dynamic, list.items[2].source);
 }
 
 test "tilemap layer quads interleave with dynamic groups by render order" {
@@ -2366,7 +2527,7 @@ test "mergeTileStoreSpans replaces covered carried spans and patches nested ones
         .{ .dst_element = 8, .count = 4 },
         .{ .dst_element = 20, .count = 1 },
     };
-    var old_values = [_]u32{ 1, 10, 11, 12, 13, 2 };
+    const old_values = [_]u32{ 1, 10, 11, 12, 13, 2 };
     // New: a whole directory covering element 0, an element inside the carried block,
     // the same single element again, and a disjoint element.
     const new_spans = [_]TileStoreSpan{
@@ -2380,10 +2541,13 @@ test "mergeTileStoreSpans replaces covered carried spans and patches nested ones
     defer out_spans.deinit(allocator);
     var out_values: std.ArrayList(u32) = .empty;
     defer out_values.deinit(allocator);
+    var out_ops: std.ArrayList(TileUploadOp) = .empty;
+    defer out_ops.deinit(allocator);
     try out_spans.ensureTotalCapacity(allocator, old_spans.len + new_spans.len);
     try out_values.ensureTotalCapacity(allocator, old_values.len + new_values.len);
+    try out_ops.ensureTotalCapacity(allocator, old_spans.len + 2 * new_spans.len);
 
-    mergeTileStoreSpans(&old_spans, &old_values, &new_spans, &new_values, &out_spans, &out_values);
+    mergeTileStoreSpans(&old_spans, &old_values, &new_spans, &new_values, &out_spans, &out_values, &out_ops);
 
     try std.testing.expectEqualSlices(TileStoreSpan, &.{
         .{ .dst_element = 0, .count = 4 },
@@ -2490,6 +2654,7 @@ test "queueTileStoreUploads folds a carried batch allocation-free after reserve"
     defer renderer.tile_stores.deinit(allocator);
     defer renderer.tile_merge_spans.deinit(allocator);
     defer renderer.tile_merge_values.deinit(allocator);
+    defer renderer.tile_merge_ops.deinit(allocator);
     // Fake GPU handle: queueing only validates and records, never touches SDL.
     try renderer.tile_stores.append(allocator, .{
         .buffer = @ptrFromInt(0x1000),
@@ -2553,6 +2718,7 @@ fn deinitTileStoreTestRenderer(renderer: *Renderer) void {
     renderer.tile_store_free.deinit(renderer.allocator);
     renderer.tile_merge_spans.deinit(renderer.allocator);
     renderer.tile_merge_values.deinit(renderer.allocator);
+    renderer.tile_merge_ops.deinit(renderer.allocator);
     renderer.batch.deinit();
 }
 
@@ -3093,6 +3259,16 @@ test "submits past the reservation inside the command list's slack pass the high
     // what makes `ensureFrameBatchCapacity` grow (and can GPU-idle stall).
     try std.testing.expectEqual(capacity_before, renderer.batch.commands.capacity);
     try std.testing.expect(renderer.spriteCommandCount() > renderer.command_high_water);
+}
+
+// Reference comparator for the pre-sorted parity test. Stable: domain, then
+// depth; equal orders keep append order. The test appends static before
+// dynamic, so an equal order stays static-first, matching the merge.
+fn drawGroupOrderLessThan(_: void, a: DrawGroup, b: DrawGroup) bool {
+    const a_domain = @backingInt(a.order.domain);
+    const b_domain = @backingInt(b.order.domain);
+    if (a_domain != b_domain) return a_domain < b_domain;
+    return a.order.depth < b.order.depth;
 }
 
 test "linear merge matches stable sort for pre-sorted static and dynamic groups" {

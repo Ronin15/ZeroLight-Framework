@@ -12,6 +12,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const EntityId = types.EntityId;
+const retiredSlotGeneration = types.retiredSlotGeneration;
 const Component = types.Component;
 const ComponentMask = types.ComponentMask;
 const component_masks = types.component_masks;
@@ -24,14 +25,11 @@ const ConstMovementBodySlice = types.ConstMovementBodySlice;
 const ScopeColumnsSlice = types.ScopeColumnsSlice;
 const ConstScopeColumnsSlice = types.ConstScopeColumnsSlice;
 const FacingData = types.FacingData;
-const ConstFacingSlice = types.ConstFacingSlice;
 const PrimitiveVisual = types.PrimitiveVisual;
 const ConstPrimitiveVisualSlice = types.ConstPrimitiveVisualSlice;
 const AssetReference = types.AssetReference;
 const ConstAssetReferenceSlice = types.ConstAssetReferenceSlice;
 const BodyLevelFaction = types.BodyLevelFaction;
-const RenderCollectIndices = types.RenderCollectIndices;
-const MovementVisualDenseIndices = types.MovementVisualDenseIndices;
 const MovementSteeringDenseIndices = types.MovementSteeringDenseIndices;
 const CollisionBounds = types.CollisionBounds;
 const ConstCollisionBoundsSlice = types.ConstCollisionBoundsSlice;
@@ -51,6 +49,7 @@ const StructuralCommand = types.StructuralCommand;
 const movement_range_alignment_items = types.movement_range_alignment_items;
 const hot_soa_column_alignment = types.hot_soa_column_alignment;
 const hotStoreCapacity = types.hotStoreCapacity;
+const no_component_row = types.no_component_row;
 const MovementBodyStore = @import("movement.zig").MovementBodyStore;
 const validateMovementBody = @import("movement.zig").validateMovementBody;
 const FacingStore = @import("visual.zig").FacingStore;
@@ -101,15 +100,24 @@ const NullStructuralChangeSink = structural.NullStructuralChangeSink;
 const NullStructuralCommitPreparer = structural.NullStructuralCommitPreparer;
 const EntitySimulationMetadata = @import("../simulation_scope.zig").EntitySimulationMetadata;
 const cognition_stagger_n = @import("../simulation_scope.zig").cognition_stagger_n;
+const band_residue_n = @import("../simulation_scope.zig").band_residue_n;
 const keep_stagger_phase = @import("../simulation_scope.zig").keep_stagger_phase;
 const SimulationScopeStats = @import("../simulation_scope.zig").SimulationScopeStats;
 const SimulationTier = @import("../simulation_scope.zig").SimulationTier;
 const simd = @import("../../core/simd.zig");
 
-// `collisionBodyRefs`' result: a collider's movement row and world level.
-const CollisionBodyRefs = struct {
-    movement_body: u32,
-    level: ?u16,
+/// Leaf index and slot of an entity's think key. `leaf == think_key_absent` is not in a tree.
+pub const ThinkKeyPos = struct {
+    leaf: u32 = think_key_absent,
+    slot: u32 = 0,
+};
+
+pub const think_key_absent: u32 = std.math.maxInt(u32);
+
+/// One movement range's displaced-row count, on its own cache line.
+pub const ThinkMotionCount = struct {
+    count: u32 align(64) = 0,
+    _pad: [60]u8 = undefined,
 };
 
 pub const DataSystem = struct {
@@ -120,7 +128,7 @@ pub const DataSystem = struct {
     // Live entity count per simulation tier, maintained incrementally on
     // create/destroy/metadata-change so the per-fixed-step scope stats are O(1)
     // instead of scanning every slot. Indexed by @backingInt(SimulationTier).
-    tier_counts: [4]usize = .{ 0, 0, 0, 0 },
+    tier_counts: [std.meta.tags(SimulationTier).len]usize = @splat(0),
     /// Stamp of movement-row collision allowance. Zero is a packed epoch, not an
     /// unpacked marker. It moves when a tier crosses `allowsCollision`, and when a
     /// movement row is removed, because `swapRemove` can retarget that index.
@@ -142,6 +150,20 @@ pub const DataSystem = struct {
     ai_memories: AiMemoryStore = .{},
     ai_affects: AiAffectStore = .{},
     destructibles: DestructibleStore = .{},
+    /// Entities whose think key changed since the last order. One append per epoch.
+    think_key_dirty: std.ArrayList(EntityId) = .empty,
+    /// `think_key_epoch` when `think_key_dirty` already holds that entity. Indexed by slot.
+    think_key_stamp: std.ArrayList(u32) = .empty,
+    /// Bumped when the dirty and motion lists are drained, so stamps read empty.
+    think_key_epoch: u32 = 1,
+    /// Inverse index from entity slot to the think-key leaf. Indexed by slot.
+    think_key_pos: std.ArrayList(ThinkKeyPos) = .empty,
+    /// Bumped by `clearRetainingCapacity`. The next order drops its trees.
+    clear_epoch: u32 = 0,
+    /// Displaced entity ids since the last order, in range order.
+    think_motion_rows: std.ArrayList(EntityId) = .empty,
+    /// Per-range displaced counts for the integrate compact. One slot a range.
+    think_motion_counts: std.ArrayList(ThinkMotionCount) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) DataSystem {
         return .{ .allocator = allocator };
@@ -163,8 +185,63 @@ pub const DataSystem = struct {
         self.facings.deinit(self.allocator);
         self.movement_bodies.deinit(self.allocator);
         self.collision_allow_records.deinit(self.allocator);
+        self.think_motion_counts.deinit(self.allocator);
+        self.think_motion_rows.deinit(self.allocator);
+        self.think_key_pos.deinit(self.allocator);
+        self.think_key_stamp.deinit(self.allocator);
+        self.think_key_dirty.deinit(self.allocator);
         self.slots.deinit(self.allocator);
         self.* = init(self.allocator);
+    }
+
+    /// Slot-indexed think-key stamp and inverse index. New slots read as absent. Grow-only.
+    /// The dirty list holds at most one id per slot, so the same count covers it.
+    pub fn reserveThinkKeySlots(self: *DataSystem, count: usize) !void {
+        try self.think_key_stamp.ensureTotalCapacity(self.allocator, count);
+        try self.think_key_pos.ensureTotalCapacity(self.allocator, count);
+        try self.think_key_dirty.ensureTotalCapacity(self.allocator, count);
+        if (self.think_key_stamp.items.len < count) {
+            const old = self.think_key_stamp.items.len;
+            self.think_key_stamp.items.len = count;
+            @memset(self.think_key_stamp.items[old..], 0);
+        }
+        if (self.think_key_pos.items.len < count) {
+            const old = self.think_key_pos.items.len;
+            self.think_key_pos.items.len = count;
+            @memset(self.think_key_pos.items[old..], .{});
+        }
+        std.debug.assert(self.think_key_stamp.capacity >= count);
+        std.debug.assert(self.think_key_pos.capacity >= count);
+        std.debug.assert(self.think_key_dirty.capacity >= count);
+    }
+
+    /// Displaced-row windows for `bodies` movement rows. Grow-only.
+    pub fn reserveThinkMotion(self: *DataSystem, bodies: usize) !void {
+        try self.think_motion_rows.ensureTotalCapacity(self.allocator, bodies);
+        try self.think_motion_counts.ensureTotalCapacity(self.allocator, bodies);
+        std.debug.assert(self.think_motion_rows.capacity >= bodies);
+        std.debug.assert(self.think_motion_counts.capacity >= bodies);
+    }
+
+    fn ensureThinkKeyNote(self: *DataSystem) !void {
+        try self.reserveThinkKeySlots(self.slots.items.len);
+        try self.think_key_dirty.ensureTotalCapacity(self.allocator, self.think_key_dirty.items.len + 1);
+    }
+
+    fn noteThinkKey(self: *DataSystem, id: EntityId) void {
+        const index: usize = @intCast(id.index);
+        std.debug.assert(index < self.think_key_stamp.items.len);
+        if (self.think_key_stamp.items[index] == self.think_key_epoch) return;
+        self.think_key_stamp.items[index] = self.think_key_epoch;
+        self.think_key_dirty.appendAssumeCapacity(id);
+    }
+
+    pub fn bumpThinkKeyEpoch(self: *DataSystem) void {
+        self.think_key_epoch +%= 1;
+        if (self.think_key_epoch == 0) {
+            @memset(self.think_key_stamp.items, 0);
+            self.think_key_epoch = 1;
+        }
     }
 
     /// O(1): each population-sized store's committed row count.
@@ -175,24 +252,23 @@ pub const DataSystem = struct {
             .ai_agents = self.ai_agents.len(),
             .collision_bounds = self.collision_bounds.len(),
             .ai_perceptions = self.ai_perceptions.len(),
+            .ai_memories = self.ai_memories.len(),
             .ai_affects = self.ai_affects.len(),
         };
     }
 
     pub fn createEntity(self: *DataSystem) !EntityId {
         if (self.first_free_slot) |index| {
-            const slot = &self.slots.items[@intCast(index)];
-            self.first_free_slot = slot.next_free;
-            std.debug.assert(self.free_slot_count > 0);
-            self.free_slot_count -= 1;
-            slot.alive = true;
-            slot.next_free = null;
+            const generation = self.slots.items[@intCast(index)].generation;
+            self.unlinkFreeSlot(index, null);
+            if (generation == std.math.maxInt(u32)) return error.OutOfMemory;
+            self.slots.items[@intCast(index)].alive = true;
             // Scope metadata (tier/chunk/stagger) is born with the movement body
             // as a dense column row, not on the slot. tier_counts is maintained at
             // movement-body add/remove.
             // Reused slots keep their incremented generation so stale IDs cannot
             // address the new entity.
-            return EntityId.init(index, slot.generation) catch unreachable;
+            return EntityId.init(index, generation) catch unreachable;
         }
 
         // `u32` slot indices: exhausting them fails at this growth seam as `OutOfMemory`.
@@ -200,6 +276,19 @@ pub const DataSystem = struct {
         const index: u32 = @intCast(self.slots.items.len);
         try self.slots.append(self.allocator, .{ .generation = 1, .alive = true });
         return EntityId.init(index, 1) catch unreachable;
+    }
+
+    /// Unlinks one free-list node. `previous == null` means `index` is the head.
+    pub fn unlinkFreeSlot(self: *DataSystem, index: u32, previous: ?u32) void {
+        const next = self.slots.items[@intCast(index)].next_free;
+        if (previous) |previous_index| {
+            self.slots.items[@intCast(previous_index)].next_free = next;
+        } else {
+            self.first_free_slot = next;
+        }
+        self.slots.items[@intCast(index)].next_free = null;
+        std.debug.assert(self.free_slot_count > 0);
+        self.free_slot_count -= 1;
     }
 
     pub fn destroyEntity(self: *DataSystem, id: EntityId) error{OutOfMemory}!bool {
@@ -213,9 +302,9 @@ pub const DataSystem = struct {
         if (slot.primitive_visual_index) |dense_index| self.removePrimitiveVisualAt(@intCast(dense_index));
         if (slot.asset_ref_index) |dense_index| self.removeAssetReferenceAt(@intCast(dense_index));
         if (slot.collision_bounds_index) |dense_index| self.removeCollisionBoundsAt(@intCast(dense_index));
-        if (slot.collision_response_index) |dense_index| self.removeCollisionResponseAt(@intCast(dense_index));
-        if (slot.ai_agent_index) |dense_index| self.removeAiAgentAt(@intCast(dense_index));
-        if (slot.steering_agent_index) |dense_index| self.removeSteeringAgentAt(@intCast(dense_index));
+        if (slot.collision_response_index) |dense_index| try self.removeCollisionResponseAt(@intCast(dense_index));
+        if (slot.ai_agent_index) |dense_index| try self.removeAiAgentAt(@intCast(dense_index));
+        if (slot.steering_agent_index) |dense_index| try self.removeSteeringAgentAt(@intCast(dense_index));
         if (slot.world_level_index) |dense_index| self.removeWorldLevelAt(@intCast(dense_index));
         if (slot.faction_index) |dense_index| self.removeFactionAt(@intCast(dense_index));
         if (slot.ai_perception_index) |dense_index| self.removeAiPerceptionAt(@intCast(dense_index));
@@ -226,7 +315,7 @@ pub const DataSystem = struct {
         // tier_counts is decremented in removeMovementBodyAt (called above) since
         // the tier now lives on the dense movement-body scope row, not the slot.
         const retired_slot = &self.slots.items[@intCast(index)];
-        retired_slot.generation = nextGeneration(retired_slot.generation);
+        retired_slot.generation = retiredSlotGeneration(retired_slot.generation);
         retired_slot.alive = false;
         retired_slot.next_free = self.first_free_slot;
         retired_slot.component_mask = 0;
@@ -274,19 +363,22 @@ pub const DataSystem = struct {
     }
 
     /// Writes the full scope metadata for an entity into its dense scope row, keeping the
-    /// row's stagger phase when `metadata.stagger_phase` is `keep_stagger_phase`. The level
-    /// comes from the entity's `world_level` row when it has one, and a supplied level must
-    /// match it; without one, a `null` level keeps the row's.
+    /// row's stagger phase when `metadata.stagger_phase` is `keep_stagger_phase`. A named
+    /// phase settles the row and does not change arrival counts, so a later
+    /// `commitStaggerPhase` leaves it. The level comes from the entity's `world_level` row
+    /// when it has one, and a supplied level must match it; without one, a `null` level
+    /// keeps the row's.
     /// Requires a movement body; returns error.InvalidEntity otherwise, and
-    /// error.InvalidStaggerPhase for any other phase not below `cognition_stagger_n`.
+    /// error.InvalidStaggerPhase for any other phase not below `band_residue_n`.
     pub fn setSimulationMetadata(self: *DataSystem, id: EntityId, metadata: EntitySimulationMetadata) !void {
         try metadata.validate();
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
         const di: usize = slot.movement_body_index orelse return error.InvalidEntity;
         const stored = self.movement_bodies.scopeMetadataAt(di);
         var resolved = metadata;
-        if (resolved.stagger_phase == keep_stagger_phase) resolved.stagger_phase = stored.stagger_phase;
-        std.debug.assert(resolved.stagger_phase < cognition_stagger_n);
+        const names_phase = resolved.stagger_phase != keep_stagger_phase;
+        if (!names_phase) resolved.stagger_phase = stored.stagger_phase;
+        std.debug.assert(resolved.stagger_phase < band_residue_n);
         if (slot.world_level_index) |world_level_index| {
             const world_level = self.world_levels.get(@intCast(world_level_index));
             if (metadata.level) |level| std.debug.assert(level == world_level);
@@ -296,8 +388,108 @@ pub const DataSystem = struct {
         try self.noteCollisionAllow(id, stored.tier, metadata.tier);
         self.tier_counts[@backingInt(stored.tier)] -= 1;
         self.tier_counts[@backingInt(metadata.tier)] += 1;
+        const old_level = stored.level orelse 0;
+        const new_level = resolved.level orelse old_level;
+        const key_changed = old_level != new_level or stored.chunk.x != metadata.chunk.x or stored.chunk.y != metadata.chunk.y;
+        const think_changed = slot.ai_agent_index != null and (stored.tier != metadata.tier or stored.stagger_phase != resolved.stagger_phase or stored.always_active != resolved.always_active or old_level != new_level);
+        if (think_changed) try self.ensureThinkKeyNote();
+        // Tier lands before the retarget so a retry does not apply it twice. The chunk and level
+        // land after the row is linked, so a failed retarget keeps the old key.
+        if (key_changed) {
+            var staged = resolved;
+            staged.chunk = stored.chunk;
+            staged.level = stored.level;
+            self.movement_bodies.setScopeMetadata(di, staged);
+            if (names_phase) self.movement_bodies.markStaggerSettled(di);
+            if (think_changed) self.noteThinkKey(id);
+            try self.movement_bodies.retargetDrawable(self.allocator, di, new_level, metadata.chunk.x, metadata.chunk.y);
+        }
         self.movement_bodies.setScopeMetadata(di, resolved);
+        if (names_phase) self.movement_bodies.markStaggerSettled(di);
+        if (think_changed) self.noteThinkKey(id);
+        try self.movement_bodies.reserveDrawableNeighborLevels(self.allocator, di);
         self.snapInterpolationIfStill(di, metadata.tier);
+        try self.noteMovementParticipation(id);
+        const row = self.movementBodyDenseIndex(id) orelse return error.InvalidEntity;
+        self.mirrorLinkedScope(row);
+        self.movement_bodies.clearPendingRow(row);
+    }
+
+    /// Installs the spatial index's cell grid. The same scalars are a no-op.
+    pub fn setStaggerCellGrid(self: *DataSystem, cell_size: f32, cells_x: u32, cells_y: u32) void {
+        self.movement_bodies.setStaggerCellGrid(cell_size, cells_x, cells_y);
+    }
+
+    /// Installs world `world_id`'s cell grid. Id 0 is `setStaggerCellGrid`. Any other id keeps
+    /// its own grid and arrival maps. The same scalars are a no-op. Different scalars assert
+    /// when that id already has arrivals or level origins.
+    pub fn setStaggerWorldGrid(self: *DataSystem, world_id: u32, cell_size: f32, cells_x: u32, cells_y: u32) !void {
+        try self.movement_bodies.setStaggerWorldGrid(self.allocator, world_id, cell_size, cells_x, cells_y);
+    }
+
+    /// Destroys `world_id`'s holders in reverse commit order, then frees that id's arrival map,
+    /// level origins, and holder list. Other ids' rows and maps stay. `error.OutOfMemory` returns
+    /// before the first destroy and leaves this id's rows and maps unchanged.
+    pub fn releaseStaggerWorld(self: *DataSystem, world_id: u32) error{OutOfMemory}!void {
+        const holders = self.movement_bodies.staggerHolderCount(world_id);
+        if (holders != 0) {
+            const need = self.collision_allow_records.items.len + holders * 3;
+            try self.collision_allow_records.ensureTotalCapacity(self.allocator, need);
+            const entities = self.movement_bodies.sliceConst().entities;
+            while (self.movement_bodies.lastStaggerHolder(world_id)) |row| {
+                const before = self.movement_bodies.staggerHolderCount(world_id);
+                // `row` is a live movement index below the sliced length.
+                const entity = entities[@intCast(row)];
+                // Three allow records per holder were reserved above, so the removal cannot allocate.
+                const removed = self.destroyEntity(entity) catch unreachable; // lint:allow catch-unreachable: collision-allow records were reserved for every holder
+                std.debug.assert(removed);
+                std.debug.assert(self.movement_bodies.staggerHolderCount(world_id) == before - 1);
+            }
+        }
+        self.movement_bodies.releaseStaggerWorld(self.allocator, world_id);
+    }
+
+    /// Settles `id`'s stagger phase from its cell's AI arrival residue. Returns immediately
+    /// when `id` has no movement row, the phase is already settled, no cell grid is
+    /// installed, or the row has no AI. A row with no AI stays unsettled and takes no residue.
+    /// A new cell reserves its level origin and arrival key before either put; `OutOfMemory`
+    /// leaves the row unsettled and inserts neither key.
+    pub fn commitStaggerPhase(self: *DataSystem, id: EntityId) !void {
+        try self.commitStaggerPhaseMode(id, false);
+    }
+
+    /// `commitStaggerPhase` for a structural commit whose preflight reserved one arrival
+    /// key and one level origin per AI create. The put does not allocate.
+    pub fn commitReservedStaggerPhase(self: *DataSystem, id: EntityId) !void {
+        try self.commitStaggerPhaseMode(id, true);
+    }
+
+    /// `commitStaggerPhase` against world `world_id`'s grid. Id 0 is that function. Any other
+    /// id reserves its own slots. A missing grid settles nothing.
+    pub fn commitStaggerPhaseForWorld(self: *DataSystem, id: EntityId, world_id: u32) !void {
+        if (world_id == 0) return self.commitStaggerPhase(id);
+        const slot = self.resolveSlot(id) orelse return;
+        const index: usize = slot.movement_body_index orelse return;
+        const level = self.worldLevelConst(id) orelse 0;
+        const has_ai = slot.ai_agent_index != null;
+        const before = self.movement_bodies.scopeMetadataAt(index).stagger_phase;
+        if (has_ai and self.movement_bodies.staggerCommitOpen(index)) try self.ensureThinkKeyNote();
+        try self.movement_bodies.commitStagger(self.allocator, world_id, index, level, has_ai, false);
+        if (has_ai and self.movement_bodies.scopeMetadataAt(index).stagger_phase != before) self.noteThinkKey(id);
+        self.mirrorLinkedScope(index);
+    }
+
+    fn commitStaggerPhaseMode(self: *DataSystem, id: EntityId, assume_capacity: bool) !void {
+        const slot = self.resolveSlot(id) orelse return;
+        const index: usize = slot.movement_body_index orelse return;
+        if (!self.movement_bodies.staggerCommitOpen(index)) return;
+        const level = self.worldLevelConst(id) orelse 0;
+        const has_ai = slot.ai_agent_index != null;
+        const before = self.movement_bodies.scopeMetadataAt(index).stagger_phase;
+        if (has_ai) try self.ensureThinkKeyNote();
+        try self.movement_bodies.commitStagger(self.allocator, 0, index, level, has_ai, assume_capacity);
+        if (has_ai and self.movement_bodies.scopeMetadataAt(index).stagger_phase != before) self.noteThinkKey(id);
+        self.mirrorLinkedScope(index);
     }
 
     /// Changes an entity's simulation tier while preserving chunk, stagger_phase,
@@ -307,17 +499,22 @@ pub const DataSystem = struct {
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
         const di: usize = slot.movement_body_index orelse return error.InvalidEntity;
         const old_tier = self.movement_bodies.tierAt(di);
+        const think_changed = slot.ai_agent_index != null and old_tier != tier;
+        if (think_changed) try self.ensureThinkKeyNote();
         // The record lands before the tier, so a failed append leaves the row.
         try self.noteCollisionAllow(id, old_tier, tier);
         self.tier_counts[@backingInt(old_tier)] -= 1;
         self.tier_counts[@backingInt(tier)] += 1;
         self.movement_bodies.setTier(di, tier);
+        if (think_changed) self.noteThinkKey(id);
         // chunk, stagger_phase, and always_active are intentionally preserved.
         self.snapInterpolationIfStill(di, tier);
+        try self.noteMovementParticipation(id);
+        const row = self.movementBodyDenseIndex(id) orelse return error.InvalidEntity;
+        self.mirrorLinkedScope(row);
     }
 
-    // Dormant and kinematic are the tiers that do not allow collision. Locomotion
-    // and cognition cross neither each other nor this stamp. The entity is recorded
+    // A tier that crosses `allowsCollision` stamps the epoch. The entity is recorded
     // before the bump; a failed append leaves the epoch and the tier alone.
     fn noteCollisionAllow(self: *DataSystem, id: EntityId, old_tier: SimulationTier, new_tier: SimulationTier) error{OutOfMemory}!void {
         if (old_tier.allowsCollision() == new_tier.allowsCollision()) return;
@@ -325,12 +522,8 @@ pub const DataSystem = struct {
         self.collision_allow_epoch +%= 1;
     }
 
-    /// When an entity enters a non-moving tier, snap previous=position so render
-    /// interpolation (lerp previous→position) does not oscillate, and zero its
-    /// velocity. Zeroing is what lets the movement processor integrate the full
-    /// contiguous SoA range every step: a non-moving row integrates as a no-op
-    /// instead of drifting on a stale velocity, so movement needs no scattered
-    /// skip-path. Velocity is re-established by AI intents when the row reactivates.
+    /// When an entity enters a non-moving tier, snap previous to position so render
+    /// interpolation does not oscillate, and zero its velocity.
     fn snapInterpolationIfStill(self: *DataSystem, di: usize, tier: SimulationTier) void {
         if (tier.allowsMovement()) return;
         self.movement_bodies.snapPreviousToPosition(di);
@@ -361,14 +554,17 @@ pub const DataSystem = struct {
     /// the scoped gather filters. `total_entities` is the count of entities carrying a
     /// simulation tier (i.e. those with a movement body), not the full live-entity set.
     pub fn simulationScopeStatsFullActive(self: *const DataSystem) SimulationScopeStats {
+        var total_entities: usize = 0;
+        for (self.tier_counts) |count| total_entities += count;
         return .{
-            .total_entities = self.tier_counts[0] + self.tier_counts[1] + self.tier_counts[2] + self.tier_counts[3],
+            .total_entities = total_entities,
             .dormant_entities = self.tier_counts[@backingInt(SimulationTier.dormant)],
             .kinematic_entities = self.tier_counts[@backingInt(SimulationTier.kinematic)],
             .locomotion_entities = self.tier_counts[@backingInt(SimulationTier.locomotion)],
             .cognition_entities = self.tier_counts[@backingInt(SimulationTier.cognition)],
-            .movement_stage_entities = self.movement_bodies.len(),
-            .collision_stage_entities = self.collision_bounds.dynamic_ids.items.len,
+            .lowest_entities = self.tier_counts[@backingInt(SimulationTier.lowest)],
+            .movement_stage_entities = self.movement_bodies.advancing,
+            .collision_stage_entities = self.collision_bounds.colliding,
             .collision_response_stage_entities = self.collision_responses.len(),
             .ai_stage_entities = self.ai_agents.len(),
             .steering_stage_entities = self.steering_agents.len(),
@@ -450,12 +646,16 @@ pub const DataSystem = struct {
         self.facings.clearRetainingCapacity();
         self.movement_bodies.clearRetainingCapacity();
         self.collision_allow_records.clearRetainingCapacity();
+        self.think_key_dirty.clearRetainingCapacity();
+        self.think_motion_rows.clearRetainingCapacity();
+        self.clear_epoch +%= 1;
+        self.bumpThinkKeyEpoch();
 
         self.first_free_slot = null;
         self.free_slot_count = self.slots.items.len;
-        self.tier_counts = .{ 0, 0, 0, 0 };
+        self.tier_counts = @splat(0);
         for (self.slots.items, 0..) |*slot, index| {
-            slot.generation = nextGeneration(slot.generation);
+            slot.generation = retiredSlotGeneration(slot.generation);
             slot.alive = false;
             slot.next_free = self.first_free_slot;
             slot.component_mask = 0;
@@ -482,17 +682,40 @@ pub const DataSystem = struct {
     }
 
     pub fn setMovementBody(self: *DataSystem, id: EntityId, body: MovementBody) !void {
+        try self.setMovementBodyMode(id, body, false);
+    }
+
+    /// `setMovementBody` when the commit's drawable slots are already reserved.
+    pub fn setMovementBodyReserved(self: *DataSystem, id: EntityId, body: MovementBody) !void {
+        try self.setMovementBodyMode(id, body, true);
+    }
+
+    fn setMovementBodyMode(self: *DataSystem, id: EntityId, body: MovementBody, reserved: bool) !void {
         try validateMovementBody(body);
         // Public set* calls are upserts: existing component rows are overwritten,
         // while missing rows are appended and registered in the entity slot.
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
         if (slot.movement_body_index) |index| {
+            const stored = self.movement_bodies.get(@intCast(index));
+            const position_changed = slot.ai_agent_index != null and (stored.position.x != body.position.x or stored.position.y != body.position.y or stored.previous_position.x != body.previous_position.x or stored.previous_position.y != body.previous_position.y);
+            if (position_changed) try self.ensureThinkKeyNote();
             self.movement_bodies.set(@intCast(index), body);
+            // A failed create leaves the row without its world-level mirror. This upsert is the retry.
+            // The flag follows a successful sync, same as the create path.
+            if (slot.world_level_index) |world_level_index| {
+                const level = self.world_levels.get(@intCast(world_level_index));
+                try self.syncScopeLevelFromWorldLevel(id, level, reserved);
+                self.movement_bodies.setHasWorldLevel(index, true);
+            }
+            if (position_changed) self.noteThinkKey(id);
+            try self.noteMovementParticipation(id);
+            self.noteRestingPosition(id);
             return;
         }
 
         // Removal records this id and, when the row is not the tail, the id swapRemove
         // moves. Reserved before the append so that cleanup cannot allocate.
+        if (slot.ai_agent_index != null) try self.ensureThinkKeyNote();
         try self.collision_allow_records.ensureTotalCapacity(self.allocator, self.collision_allow_records.items.len + 2);
         const dense_index = try self.movement_bodies.append(self.allocator, id, body);
         slot.movement_body_index = dense_index;
@@ -503,21 +726,44 @@ pub const DataSystem = struct {
         // body re-added after being destroyed while the visual persisted) — sync
         // the new row's flag so render collect doesn't skip it.
         if (slot.primitive_visual_index != null) {
-            self.movement_bodies.setHasPrimitiveVisual(@intCast(dense_index), true);
+            try self.linkMovementVisual(dense_index, reserved);
+            // Before the level sync, so a failed sync cannot leave a linked row of defaults.
+            self.mirrorDrawableAppearance(id);
         }
         // Bounds and AI rows may already exist: the new row mirrors them for the world gate.
         if (slot.collision_bounds_index) |bounds_index| {
             self.movement_bodies.setCollisionBounds(dense_index, self.collision_bounds.get(@intCast(bounds_index)));
         }
-        if (slot.ai_agent_index != null) self.movement_bodies.setHasAiAgent(dense_index, true);
+        if (slot.ai_agent_index) |ai_index| {
+            self.movement_bodies.setHasAiAgent(dense_index, true);
+            self.movement_bodies.setAiRow(dense_index, ai_index);
+            self.ai_agents.setMovementRow(ai_index, dense_index);
+            self.mirrorLinkedScope(dense_index);
+        }
+        if (slot.collision_bounds_index) |bounds_index| {
+            self.movement_bodies.setBoundsRow(dense_index, bounds_index);
+            self.collision_bounds.setMovementRow(bounds_index, dense_index);
+            self.collision_bounds.setTier(bounds_index, self.movement_bodies.tierAt(dense_index));
+        }
         // A world-level row may already exist (setWorldLevel called first) —
         // sync it onto the new scope row.
         if (slot.world_level_index) |world_level_index| {
             const level = self.world_levels.get(@intCast(world_level_index));
-            self.syncScopeLevelFromWorldLevel(id, level);
+            try self.syncScopeLevelFromWorldLevel(id, level, reserved);
+            self.movement_bodies.setHasWorldLevel(dense_index, true);
         }
-        // An existing body write does not change static membership. A new body can.
-        self.syncDynamicBounds(id);
+        try self.noteMovementParticipation(id);
+        self.noteRestingPosition(id);
+        if (slot.ai_agent_index != null) self.noteThinkKey(id);
+    }
+
+    fn linkMovementVisual(self: *DataSystem, movement_index: u32, reserved: bool) !void {
+        const index: usize = movement_index;
+        if (reserved) {
+            self.movement_bodies.linkReservedVisual(index);
+        } else {
+            try self.movement_bodies.setHasPrimitiveVisual(self.allocator, index, true);
+        }
     }
 
     pub fn movementBodyPtr(self: *DataSystem, id: EntityId) ?MovementBodyPtr {
@@ -556,43 +802,6 @@ pub const DataSystem = struct {
         };
     }
 
-    /// A collider's movement row and world level (null without the component), read
-    /// through the caller's `worldLevelSliceConst().levels`: one slot resolve per call and no
-    /// store slice.
-    pub fn collisionBodyRefs(self: *const DataSystem, id: EntityId, levels: []const u16) ?CollisionBodyRefs {
-        const slot = self.resolveSlotConst(id) orelse return null;
-        const movement_body = slot.movement_body_index orelse return null;
-        return .{
-            .movement_body = movement_body,
-            .level = if (slot.world_level_index) |index| levels[index] else null,
-        };
-    }
-
-    /// Drawable indices for a movement-body dense row. The movement index is the
-    /// loop anchor for render collect and matches scope columns (`tier`, `chunk_*`).
-    /// The caller passes the movement column slice it is already iterating and the
-    /// primitive-visual row count (for the debug bounds assert) so this stays a pure
-    /// slot resolve with no per-row MultiArrayList slice rebuild — the 11-column and
-    /// 15-column rebuilds this used to do are dead work in the hot render-collect
-    /// loop (and the 15-column rebuild only fed a bounds assert ReleaseFast strips).
-    /// The caller has already confirmed `movement.has_primitive_visual[movement_index]`.
-    pub fn renderCollectIndicesForMovement(
-        self: *const DataSystem,
-        movement: ConstMovementBodySlice,
-        movement_index: usize,
-        primitive_visual_count: usize,
-    ) ?RenderCollectIndices {
-        if (movement_index >= movement.entities.len) return null;
-        const slot = self.resolveSlotConst(movement.entities[movement_index]) orelse return null;
-        const visual_index = slot.primitive_visual_index orelse return null;
-        std.debug.assert(visual_index < primitive_visual_count);
-        return .{
-            .visual_index = @intCast(visual_index),
-            .asset_ref_index = if (slot.asset_ref_index) |index| @intCast(index) else null,
-            .facing_index = if (slot.facing_index) |index| @intCast(index) else null,
-        };
-    }
-
     pub fn movementBodySlice(self: *DataSystem) MovementBodySlice {
         return self.movement_bodies.slice();
     }
@@ -605,18 +814,12 @@ pub const DataSystem = struct {
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
         if (slot.facing_index) |index| {
             self.facings.setDirection(@intCast(index), facing.direction);
-            return;
+        } else {
+            const dense_index = try self.facings.append(self.allocator, id, facing);
+            slot.facing_index = dense_index;
+            slot.addComponent(.facing);
         }
-
-        const dense_index = try self.facings.append(self.allocator, id, facing);
-        slot.facing_index = dense_index;
-        slot.addComponent(.facing);
-    }
-
-    pub fn facingPtr(self: *DataSystem, id: EntityId) ?*Facing {
-        const slot = self.resolveSlot(id) orelse return null;
-        const dense_index = slot.facing_index orelse return null;
-        return self.facings.directionPtr(@intCast(dense_index));
+        self.mirrorDrawableAppearance(id);
     }
 
     pub fn facingConst(self: *const DataSystem, id: EntityId) ?FacingData {
@@ -625,18 +828,24 @@ pub const DataSystem = struct {
         return .{ .direction = self.facings.directionAt(@intCast(dense_index)) };
     }
 
-    pub fn facingSliceConst(self: *const DataSystem) ConstFacingSlice {
-        return self.facings.sliceConst();
+    pub fn setPrimitiveVisual(self: *DataSystem, id: EntityId, visual: PrimitiveVisual) !void {
+        try self.setPrimitiveVisualMode(id, visual, false);
     }
 
-    pub fn setPrimitiveVisual(self: *DataSystem, id: EntityId, visual: PrimitiveVisual) !void {
+    /// `setPrimitiveVisual` when the commit's drawable slots are already reserved.
+    pub fn setPrimitiveVisualReserved(self: *DataSystem, id: EntityId, visual: PrimitiveVisual) !void {
+        try self.setPrimitiveVisualMode(id, visual, true);
+    }
+
+    fn setPrimitiveVisualMode(self: *DataSystem, id: EntityId, visual: PrimitiveVisual, reserved: bool) !void {
         try validatePrimitiveVisual(visual);
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
         if (slot.primitive_visual_index) |index| {
             self.primitive_visuals.set(@intCast(index), visual);
             if (slot.movement_body_index) |movement_index| {
-                self.movement_bodies.setHasPrimitiveVisual(@intCast(movement_index), true);
+                try self.linkMovementVisual(movement_index, reserved);
             }
+            self.mirrorDrawableAppearance(id);
             return;
         }
 
@@ -644,30 +853,15 @@ pub const DataSystem = struct {
         slot.primitive_visual_index = dense_index;
         slot.addComponent(.primitive_visual);
         if (slot.movement_body_index) |movement_index| {
-            self.movement_bodies.setHasPrimitiveVisual(@intCast(movement_index), true);
+            try self.linkMovementVisual(movement_index, reserved);
         }
+        self.mirrorDrawableAppearance(id);
     }
 
     pub fn primitiveVisualConst(self: *const DataSystem, id: EntityId) ?PrimitiveVisual {
         const slot = self.resolveSlotConst(id) orelse return null;
         const dense_index = slot.primitive_visual_index orelse return null;
         return self.primitive_visuals.get(@intCast(dense_index));
-    }
-
-    pub fn primitiveVisualSliceConst(self: *const DataSystem) ConstPrimitiveVisualSlice {
-        return self.primitive_visuals.sliceConst();
-    }
-
-    /// One slot resolve → dense movement + visual row indices for the plane-entry gather.
-    /// Null if the entity is missing either component (or is not alive).
-    pub fn movementVisualDenseIndices(self: *const DataSystem, id: EntityId) ?MovementVisualDenseIndices {
-        const slot = self.resolveSlotConst(id) orelse return null;
-        const movement = slot.movement_body_index orelse return null;
-        const visual = slot.primitive_visual_index orelse return null;
-        return .{
-            .movement = @intCast(movement),
-            .visual = @intCast(visual),
-        };
     }
 
     /// One slot resolve → dense movement + steering-agent indices for steering select.
@@ -687,12 +881,44 @@ pub const DataSystem = struct {
 
         if (slot.asset_ref_index) |index| {
             self.asset_refs.set(@intCast(index), asset_ref);
-            return;
+        } else {
+            const dense_index = try self.asset_refs.append(self.allocator, id, asset_ref);
+            slot.asset_ref_index = dense_index;
+            slot.addComponent(.asset_reference);
         }
+        self.mirrorDrawableAppearance(id);
+    }
 
-        const dense_index = try self.asset_refs.append(self.allocator, id, asset_ref);
-        slot.asset_ref_index = dense_index;
-        slot.addComponent(.asset_reference);
+    // One write of every appearance column. A facing change rewrites visual and asset too.
+    fn mirrorDrawableAppearance(self: *DataSystem, id: EntityId) void {
+        const slot = self.resolveSlot(id) orelse return;
+        const movement_index = slot.movement_body_index orelse return;
+        const visual_index = slot.primitive_visual_index orelse return;
+        const visual = self.primitive_visuals.get(@intCast(visual_index));
+        const asset = if (slot.asset_ref_index) |index| self.asset_refs.get(@intCast(index)) else null;
+        const direction = if (slot.facing_index) |index| self.facings.directionAt(@intCast(index)) else Facing.down;
+        self.movement_bodies.writeDrawableAppearance(@intCast(movement_index), .{
+            .size_x = visual.size.x,
+            .size_y = visual.size.y,
+            .color_r = visual.color.r,
+            .color_g = visual.color.g,
+            .color_b = visual.color.b,
+            .color_a = visual.color.a,
+            .depth_value = @backingInt(visual.depth),
+            .has_asset = asset != null,
+            .sprite = if (asset) |row| row.sprite else @as(SpriteAssetId, @fromBackingInt(0)),
+            .atlas_entry_id = if (asset) |row| row.atlas_entry_id else AssetReference.no_atlas_entry,
+            .has_facing = slot.facing_index != null,
+            .direction = direction,
+            .marker_color_r = visual.marker_color.r,
+            .marker_color_g = visual.marker_color.g,
+            .marker_color_b = visual.marker_color.b,
+            .marker_color_a = visual.marker_color.a,
+            .marker_depth_value = @backingInt(visual.marker_depth_band),
+            .marker_length = visual.marker_length,
+            .marker_depth = visual.marker_depth,
+            .marker_margin = visual.marker_margin,
+        });
     }
 
     pub fn assetReferenceSliceConst(self: *const DataSystem) ConstAssetReferenceSlice {
@@ -711,7 +937,12 @@ pub const DataSystem = struct {
         const dense_index = try self.collision_bounds.append(self.allocator, id, bounds);
         slot.collision_bounds_index = dense_index;
         slot.addComponent(.collision_bounds);
-        if (slot.movement_body_index) |movement_index| self.movement_bodies.setCollisionBounds(movement_index, bounds);
+        if (slot.movement_body_index) |movement_index| {
+            self.movement_bodies.setCollisionBounds(movement_index, bounds);
+            self.movement_bodies.setBoundsRow(movement_index, dense_index);
+            self.collision_bounds.setMovementRow(dense_index, movement_index);
+            self.collision_bounds.setTier(dense_index, self.movement_bodies.tierAt(movement_index));
+        }
         // In-place size writes do not change membership. Append can complete a static obstacle.
         self.syncDynamicBounds(id);
     }
@@ -731,14 +962,14 @@ pub const DataSystem = struct {
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
         if (slot.collision_response_index) |index| {
             self.collision_responses.set(@intCast(index), response);
-            self.syncDynamicBounds(id);
+            try self.noteMovementParticipation(id);
             return;
         }
 
         const dense_index = try self.collision_responses.append(self.allocator, id, response);
         slot.collision_response_index = dense_index;
         slot.addComponent(.collision_response);
-        self.syncDynamicBounds(id);
+        try self.noteMovementParticipation(id);
     }
 
     pub fn collisionResponseConst(self: *const DataSystem, id: EntityId) ?CollisionResponse {
@@ -759,10 +990,24 @@ pub const DataSystem = struct {
             return;
         }
 
+        try self.ensureThinkKeyNote();
         const dense_index = try self.ai_agents.append(self.allocator, id, agent);
         slot.ai_agent_index = dense_index;
         slot.addComponent(.ai_agent);
-        if (slot.movement_body_index) |movement_index| self.movement_bodies.setHasAiAgent(movement_index, true);
+        if (slot.movement_body_index) |movement_index| {
+            self.movement_bodies.setHasAiAgent(movement_index, true);
+            self.movement_bodies.setAiRow(movement_index, dense_index);
+            self.ai_agents.setMovementRow(dense_index, movement_index);
+            self.mirrorLinkedScope(movement_index);
+        }
+        if (slot.faction_index) |faction_index| {
+            self.ai_agents.setFactionColumn(dense_index, self.factions.factionAt(faction_index));
+        }
+        if (slot.ai_perception_index) |perception_index| self.ai_agents.setPerceptionRow(dense_index, perception_index);
+        if (slot.ai_memory_index) |memory_index| self.ai_agents.setMemoryRow(dense_index, memory_index);
+        if (slot.ai_affect_index) |affect_index| self.ai_agents.setAffectRow(dense_index, affect_index);
+        self.noteThinkKey(id);
+        try self.noteMovementParticipation(id);
     }
 
     pub fn aiAgentSliceConst(self: *const DataSystem) ConstAiAgentSlice {
@@ -786,6 +1031,7 @@ pub const DataSystem = struct {
         const dense_index = try self.steering_agents.append(self.allocator, id, agent);
         slot.steering_agent_index = dense_index;
         slot.addComponent(.steering_agent);
+        try self.noteMovementParticipation(id);
     }
 
     pub fn steeringAgentDenseIndex(self: *const DataSystem, id: EntityId) ?usize {
@@ -799,6 +1045,15 @@ pub const DataSystem = struct {
     }
 
     pub fn setWorldLevel(self: *DataSystem, id: EntityId, level: u16) !void {
+        try self.setWorldLevelMode(id, level, false);
+    }
+
+    /// `setWorldLevel` when the commit's drawable slots are already reserved.
+    pub fn setWorldLevelReserved(self: *DataSystem, id: EntityId, level: u16) !void {
+        try self.setWorldLevelMode(id, level, true);
+    }
+
+    fn setWorldLevelMode(self: *DataSystem, id: EntityId, level: u16, reserved: bool) !void {
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
         if (slot.world_level_index) |index| {
             self.world_levels.set(@intCast(index), level);
@@ -807,7 +1062,10 @@ pub const DataSystem = struct {
             slot.world_level_index = dense_index;
             slot.addComponent(.world_level);
         }
-        self.syncScopeLevelFromWorldLevel(id, level);
+        try self.syncScopeLevelFromWorldLevel(id, level, reserved);
+        if (slot.movement_body_index) |movement_index| {
+            self.movement_bodies.setHasWorldLevel(@intCast(movement_index), true);
+        }
     }
 
     pub fn worldLevelConst(self: *const DataSystem, id: EntityId) ?u16 {
@@ -822,14 +1080,18 @@ pub const DataSystem = struct {
 
     pub fn setFaction(self: *DataSystem, id: EntityId, entity_faction: Faction) !void {
         const slot = self.resolveSlot(id) orelse return error.InvalidEntity;
+        const previous = if (slot.faction_index) |index| self.factions.factionAt(@intCast(index)) else null;
+        const think_changed = slot.ai_agent_index != null and if (previous) |faction| faction != entity_faction else true;
+        if (think_changed) try self.ensureThinkKeyNote();
         if (slot.faction_index) |index| {
             self.factions.setFaction(@intCast(index), entity_faction);
-            return;
+        } else {
+            const dense_index = try self.factions.append(self.allocator, id, entity_faction);
+            slot.faction_index = dense_index;
+            slot.addComponent(.faction);
         }
-
-        const dense_index = try self.factions.append(self.allocator, id, entity_faction);
-        slot.faction_index = dense_index;
-        slot.addComponent(.faction);
+        if (slot.ai_agent_index) |ai_index| self.ai_agents.setFactionColumn(ai_index, entity_faction);
+        if (think_changed) self.noteThinkKey(id);
     }
 
     pub fn factionConst(self: *const DataSystem, id: EntityId) ?Faction {
@@ -851,6 +1113,7 @@ pub const DataSystem = struct {
         const dense_index = try self.ai_perceptions.append(self.allocator, id, perception_value);
         slot.ai_perception_index = dense_index;
         slot.addComponent(.ai_perception);
+        self.attachOptionalAiRow(slot, .perception, dense_index);
     }
 
     pub fn aiPerceptionSliceConst(self: *const DataSystem) ConstPerceptionSlice {
@@ -883,6 +1146,7 @@ pub const DataSystem = struct {
         const dense_index = try self.ai_memories.append(self.allocator, id, memory_value);
         slot.ai_memory_index = dense_index;
         slot.addComponent(.ai_memory);
+        self.attachOptionalAiRow(slot, .memory, dense_index);
     }
 
     pub fn aiMemorySliceConst(self: *const DataSystem) ConstAiMemorySlice {
@@ -915,6 +1179,7 @@ pub const DataSystem = struct {
         const dense_index = try self.ai_affects.append(self.allocator, id, affect_value);
         slot.ai_affect_index = dense_index;
         slot.addComponent(.ai_affect);
+        self.attachOptionalAiRow(slot, .affect, dense_index);
     }
 
     pub fn aiAffectSliceConst(self: *const DataSystem) ConstAiAffectSlice {
@@ -957,14 +1222,24 @@ pub const DataSystem = struct {
     }
 
     // Rewrites only the scope row's level; the rest of the row is as stored.
-    fn syncScopeLevelFromWorldLevel(self: *DataSystem, id: EntityId, level: u16) void {
+    fn syncScopeLevelFromWorldLevel(self: *DataSystem, id: EntityId, level: u16, reserved: bool) !void {
         const slot = self.resolveSlotConst(id) orelse return;
         const di: usize = slot.movement_body_index orelse return;
         var metadata = self.movement_bodies.scopeMetadataAt(di);
         if (metadata.level == level) return;
+        const think_changed = slot.ai_agent_index != null;
+        if (think_changed) try self.ensureThinkKeyNote();
+        // Level lands after the row is linked, so a failed retarget keeps the old level and a retry moves it.
+        if (reserved) {
+            self.movement_bodies.retargetReservedDrawable(di, level, metadata.chunk.x, metadata.chunk.y);
+        } else {
+            try self.movement_bodies.retargetDrawable(self.allocator, di, level, metadata.chunk.x, metadata.chunk.y);
+        }
         metadata.level = level;
         self.movement_bodies.setScopeMetadata(di, metadata);
+        if (think_changed) self.noteThinkKey(id);
         self.snapInterpolationIfStill(di, metadata.tier);
+        self.mirrorLinkedScope(di);
     }
 
     pub const applyStructuralCommands = structural.applyStructuralCommands;
@@ -972,6 +1247,10 @@ pub const DataSystem = struct {
     pub const applyStructuralCommandsWithChangeSink = structural.applyStructuralCommandsWithChangeSink;
 
     pub const applyStructuralCommandsPrepared = structural.applyStructuralCommandsPrepared;
+
+    pub const projectStructuralPrefix = structural.projectStructuralPrefix;
+
+    pub const commitStructuralPrefix = structural.commitStructuralPrefix;
 
     const preflightStructuralCommands = structural.preflightStructuralCommands;
 
@@ -1005,24 +1284,103 @@ pub const DataSystem = struct {
         // The scope tier row leaves with the movement body, so drop its tier count
         // before the swap overwrites it. The moved tail row keeps its own tier.
         // A later row may land on this index; stored trigger pairs re-read it.
-        // Both ids are recorded before the bump and the removal; a failed reserve
-        // leaves the epoch, the list, and the row.
-        const entities = self.movement_bodies.sliceConst().entities;
+        // Every id whose row index changes is recorded before the bump and the
+        // removal; a failed reserve leaves the epoch, the list, and the row.
+        const bodies = &self.movement_bodies;
+        const entities = bodies.sliceConst().entities;
         const removed = entities[index];
         const last = entities.len - 1;
-        const tail: ?EntityId = if (index == last) null else entities[last];
-        try self.collision_allow_records.ensureTotalCapacity(self.allocator, self.collision_allow_records.items.len + if (tail != null) @as(usize, 2) else 1);
+        const in_prefix = index < bodies.advancing;
+        const boundary: usize = if (in_prefix) bodies.advancing - 1 else index;
+        const partner_moves = in_prefix and index != boundary;
+        const suffix_at: usize = if (in_prefix) boundary else index;
+        const tail_moves = suffix_at != last;
+        const record_count: usize = 1 + @as(usize, @intFromBool(partner_moves)) + @as(usize, @intFromBool(tail_moves));
+        try self.collision_allow_records.ensureTotalCapacity(self.allocator, self.collision_allow_records.items.len + record_count);
         self.collision_allow_records.appendAssumeCapacity(removed);
-        if (tail) |tail_id| self.collision_allow_records.appendAssumeCapacity(tail_id);
+        if (partner_moves) self.collision_allow_records.appendAssumeCapacity(entities[boundary]);
+        if (tail_moves) self.collision_allow_records.appendAssumeCapacity(entities[last]);
         self.collision_allow_epoch +%= 1;
-        self.tier_counts[@backingInt(self.movement_bodies.tierAt(index))] -= 1;
+        self.tier_counts[@backingInt(bodies.tierAt(index))] -= 1;
         const bounds_index = self.slots.items[@intCast(removed.index)].collision_bounds_index;
-        // Store removals swap the tail row into the removed row. If a row moved,
-        // the moved entity's slot must be patched immediately.
-        const moved = self.movement_bodies.removeAt(index);
-        if (moved) |entity| self.slots.items[@intCast(entity.index)].movement_body_index = @intCast(index);
+        bodies.unlinkDrawable(index);
+        const removed_ai = bodies.aiRowAt(index);
+        const removed_bounds = bodies.boundsRowAt(index);
+        const removal = bodies.removeAt(index);
+        if (removed_ai != no_component_row) self.ai_agents.setMovementRow(removed_ai, no_component_row);
+        if (removed_bounds != no_component_row) self.collision_bounds.setMovementRow(removed_bounds, no_component_row);
+        if (removal.at_index) |entity| self.retieMovementRow(entity, index);
+        if (removal.also) |also| self.retieMovementRow(also.entity, also.index);
         // Losing the movement body ends a static obstacle. The bounds row stays.
         if (bounds_index) |dense| self.collision_bounds.addDynamic(dense);
+    }
+
+    fn retieMovementRow(self: *DataSystem, entity: EntityId, index: usize) void {
+        self.slots.items[@intCast(entity.index)].movement_body_index = @intCast(index);
+        self.movement_bodies.retieDrawableMovementIndex(index);
+        const ai = self.movement_bodies.aiRowAt(index);
+        if (ai != no_component_row) self.ai_agents.setMovementRow(ai, @intCast(index));
+        const bounds = self.movement_bodies.boundsRowAt(index);
+        if (bounds != no_component_row) self.collision_bounds.setMovementRow(bounds, @intCast(index));
+    }
+
+    /// `id`'s movement row while that row still stores `id`.
+    fn movementRowForEntity(self: *const DataSystem, id: EntityId) ?usize {
+        const slot = self.resolveSlotConst(id) orelse return null;
+        const index: usize = slot.movement_body_index orelse return null;
+        if (index >= self.movement_bodies.len()) return null;
+        if (!self.movement_bodies.entityAt(index).eql(id)) return null;
+        return index;
+    }
+
+    fn movementRowAdvances(self: *const DataSystem, id: EntityId, row: usize) bool {
+        const movement = self.movement_bodies.sliceConst();
+        if (movement.velocity_x[row] != 0 or movement.velocity_y[row] != 0) return true;
+        if (self.movement_bodies.aiRowAt(row) != no_component_row) return true;
+        const slot = self.resolveSlotConst(id).?;
+        if (slot.steering_agent_index != null) return true;
+        if (slot.collision_response_index) |response| {
+            if (self.collision_responses.get(@intCast(response)).mobility == .dynamic) return true;
+        }
+        return false;
+    }
+
+    /// Swaps `id` across `advancing` when its side is wrong, then refreshes dynamic bounds.
+    /// The allow-record ensure runs before the swap. A failure leaves the rows where they were.
+    fn noteMovementParticipation(self: *DataSystem, id: EntityId) error{OutOfMemory}!void {
+        const row = self.movementRowForEntity(id) orelse return;
+        const advances = self.movementRowAdvances(id, row);
+        const in_prefix = row < self.movement_bodies.advancing;
+        if (advances != in_prefix) {
+            const partner: usize = if (advances) self.movement_bodies.advancing else self.movement_bodies.advancing - 1;
+            if (partner != row) {
+                const entities = self.movement_bodies.sliceConst().entities;
+                const other = entities[partner];
+                try self.collision_allow_records.ensureTotalCapacity(self.allocator, self.collision_allow_records.items.len + 2);
+                self.collision_allow_records.appendAssumeCapacity(id);
+                self.collision_allow_records.appendAssumeCapacity(other);
+                self.collision_allow_epoch +%= 1;
+                self.movement_bodies.exchangeRows(row, partner);
+                if (advances) self.movement_bodies.advancing += 1 else self.movement_bodies.advancing -= 1;
+                if (advances) self.movement_bodies.clearPendingRow(partner);
+                self.retieMovementRow(id, partner);
+                self.retieMovementRow(other, row);
+            } else {
+                if (advances) {
+                    self.movement_bodies.advancing += 1;
+                    self.movement_bodies.clearPendingRow(row);
+                } else {
+                    self.movement_bodies.advancing -= 1;
+                }
+            }
+        }
+        self.syncDynamicBounds(id);
+    }
+
+    /// A position write that leaves the row at rest marks its chunk pending.
+    fn noteRestingPosition(self: *DataSystem, id: EntityId) void {
+        const row = self.movementRowForEntity(id) orelse return;
+        if (row >= self.movement_bodies.advancing) self.movement_bodies.pushPendingRow(row);
     }
 
     fn removeFacingAt(self: *DataSystem, index: usize) void {
@@ -1041,42 +1399,72 @@ pub const DataSystem = struct {
     }
 
     fn removeCollisionBoundsAt(self: *DataSystem, index: usize) void {
+        const removed_movement = self.collision_bounds.movementRowAt(index);
+        if (removed_movement != no_component_row) self.movement_bodies.setBoundsRow(removed_movement, no_component_row);
         const moved = self.collision_bounds.removeAt(index);
-        if (moved) |entity| self.slots.items[@intCast(entity.index)].collision_bounds_index = @intCast(index);
+        if (moved) |entity| {
+            self.slots.items[@intCast(entity.index)].collision_bounds_index = @intCast(index);
+            const tail_movement = self.collision_bounds.movementRowAt(index);
+            if (tail_movement != no_component_row) self.movement_bodies.setBoundsRow(tail_movement, @intCast(index));
+        }
     }
 
-    fn removeCollisionResponseAt(self: *DataSystem, index: usize) void {
+    fn removeCollisionResponseAt(self: *DataSystem, index: usize) error{OutOfMemory}!void {
         const removed = self.collision_responses.sliceConst().entities[index];
         const moved = self.collision_responses.removeAt(index);
         if (moved) |entity| self.slots.items[@intCast(entity.index)].collision_response_index = @intCast(index);
         // Bounds may already have been swap-removed (destroy drops bounds first). Only a row
-        // that still belongs to this entity becomes dynamic.
+        // that still belongs to this entity is refreshed.
         const slot = &self.slots.items[@intCast(removed.index)];
         const bounds_index = slot.collision_bounds_index orelse return;
         if (@as(usize, bounds_index) >= self.collision_bounds.len()) return;
         const bounds_entity = self.collision_bounds.sliceConst().entities[bounds_index];
         if (!bounds_entity.eql(removed)) return;
-        self.collision_bounds.addDynamic(bounds_index);
-    }
-
-    fn syncDynamicBounds(self: *DataSystem, id: EntityId) void {
-        const slot = self.resolveSlot(id) orelse return;
-        const bounds_index = slot.collision_bounds_index orelse return;
-        if (self.isStaticNavigationObstacle(id)) {
-            self.collision_bounds.removeDynamic(bounds_index);
+        if (self.movementRowForEntity(removed)) |_| {
+            try self.noteMovementParticipation(removed);
         } else {
             self.collision_bounds.addDynamic(bounds_index);
         }
     }
 
-    fn removeAiAgentAt(self: *DataSystem, index: usize) void {
-        const moved = self.ai_agents.removeAt(index);
-        if (moved) |entity| self.slots.items[@intCast(entity.index)].ai_agent_index = @intCast(index);
+    fn syncDynamicBounds(self: *DataSystem, id: EntityId) void {
+        const slot = self.resolveSlot(id) orelse return;
+        const bounds_index = slot.collision_bounds_index orelse return;
+        if (self.boundsRowIsDynamic(id)) {
+            self.collision_bounds.addDynamic(bounds_index);
+        } else {
+            self.collision_bounds.removeDynamic(bounds_index);
+        }
     }
 
-    fn removeSteeringAgentAt(self: *DataSystem, index: usize) void {
+    /// A static obstacle or a row at rest is not dynamic. A bounds row with no movement
+    /// row stays dynamic. Any other bounds row is dynamic.
+    fn boundsRowIsDynamic(self: *const DataSystem, id: EntityId) bool {
+        if (self.isStaticNavigationObstacle(id)) return false;
+        const row = self.movementRowForEntity(id) orelse return true;
+        return row < self.movement_bodies.advancing;
+    }
+
+    fn removeAiAgentAt(self: *DataSystem, index: usize) error{OutOfMemory}!void {
+        const removed = self.ai_agents.sliceConst().entities[index];
+        try self.ensureThinkKeyNote();
+        const removed_movement = self.ai_agents.movementRowAt(index);
+        if (removed_movement != no_component_row) self.movement_bodies.setAiRow(removed_movement, no_component_row);
+        const moved = self.ai_agents.removeAt(index);
+        if (moved) |entity| {
+            self.slots.items[@intCast(entity.index)].ai_agent_index = @intCast(index);
+            const tail_movement = self.ai_agents.movementRowAt(index);
+            if (tail_movement != no_component_row) self.movement_bodies.setAiRow(tail_movement, @intCast(index));
+        }
+        self.noteThinkKey(removed);
+        if (self.movementRowForEntity(removed)) |_| try self.noteMovementParticipation(removed);
+    }
+
+    fn removeSteeringAgentAt(self: *DataSystem, index: usize) error{OutOfMemory}!void {
+        const removed = self.steering_agents.sliceConst().entities[index];
         const moved = self.steering_agents.removeAt(index);
         if (moved) |entity| self.slots.items[@intCast(entity.index)].steering_agent_index = @intCast(index);
+        if (self.movementRowForEntity(removed)) |_| try self.noteMovementParticipation(removed);
     }
 
     fn removeWorldLevelAt(self: *DataSystem, index: usize) void {
@@ -1090,18 +1478,157 @@ pub const DataSystem = struct {
     }
 
     fn removeAiPerceptionAt(self: *DataSystem, index: usize) void {
+        self.detachOptionalAiRow(self.ai_perceptions.entityAt(index), .perception);
         const moved = self.ai_perceptions.removeAt(index);
-        if (moved) |entity| self.slots.items[@intCast(entity.index)].ai_perception_index = @intCast(index);
+        if (moved) |entity| {
+            self.slots.items[@intCast(entity.index)].ai_perception_index = @intCast(index);
+            self.retieOptionalAiRow(entity, .perception, @intCast(index));
+        }
     }
 
     fn removeAiMemoryAt(self: *DataSystem, index: usize) void {
+        self.detachOptionalAiRow(self.ai_memories.entityAt(index), .memory);
         const moved = self.ai_memories.removeAt(index);
-        if (moved) |entity| self.slots.items[@intCast(entity.index)].ai_memory_index = @intCast(index);
+        if (moved) |entity| {
+            self.slots.items[@intCast(entity.index)].ai_memory_index = @intCast(index);
+            self.retieOptionalAiRow(entity, .memory, @intCast(index));
+        }
     }
 
     fn removeAiAffectAt(self: *DataSystem, index: usize) void {
+        self.detachOptionalAiRow(self.ai_affects.entityAt(index), .affect);
         const moved = self.ai_affects.removeAt(index);
-        if (moved) |entity| self.slots.items[@intCast(entity.index)].ai_affect_index = @intCast(index);
+        if (moved) |entity| {
+            self.slots.items[@intCast(entity.index)].ai_affect_index = @intCast(index);
+            self.retieOptionalAiRow(entity, .affect, @intCast(index));
+        }
+    }
+
+    const OptionalAiColumn = enum { perception, memory, affect };
+
+    fn attachOptionalAiRow(self: *DataSystem, slot: *EntitySlot, column: OptionalAiColumn, dense_index: u32) void {
+        if (slot.ai_agent_index) |ai_index| {
+            switch (column) {
+                .perception => self.ai_agents.setPerceptionRow(ai_index, dense_index),
+                .memory => self.ai_agents.setMemoryRow(ai_index, dense_index),
+                .affect => self.ai_agents.setAffectRow(ai_index, dense_index),
+            }
+            if (slot.movement_body_index) |movement_index| self.mirrorLinkedScope(movement_index);
+        }
+    }
+
+    fn detachOptionalAiRow(self: *DataSystem, entity: EntityId, column: OptionalAiColumn) void {
+        const slot = &self.slots.items[@intCast(entity.index)];
+        const ai_index = slot.ai_agent_index orelse return;
+        // Destroy drops the AI row first. The slot still names that index, which now holds
+        // the swapped tail or is past the store.
+        if (ai_index >= self.ai_agents.len()) return;
+        if (!self.ai_agents.sliceConst().entities[ai_index].eql(entity)) return;
+        switch (column) {
+            .perception => self.ai_agents.setPerceptionRow(ai_index, no_component_row),
+            .memory => self.ai_agents.setMemoryRow(ai_index, no_component_row),
+            .affect => self.ai_agents.setAffectRow(ai_index, no_component_row),
+        }
+    }
+
+    fn retieOptionalAiRow(self: *DataSystem, entity: EntityId, column: OptionalAiColumn, dense_index: u32) void {
+        const slot = &self.slots.items[@intCast(entity.index)];
+        const ai_index = slot.ai_agent_index orelse return;
+        switch (column) {
+            .perception => self.ai_agents.setPerceptionRow(ai_index, dense_index),
+            .memory => self.ai_agents.setMemoryRow(ai_index, dense_index),
+            .affect => self.ai_agents.setAffectRow(ai_index, dense_index),
+        }
+    }
+
+    /// Copies the movement row's scope and motion onto its AI row, and its tier onto its bounds row.
+    fn mirrorLinkedScope(self: *DataSystem, movement_index: usize) void {
+        const metadata = self.movement_bodies.scopeMetadataAt(movement_index);
+        const body = self.movement_bodies.get(movement_index);
+        const ai_row = self.movement_bodies.aiRowAt(movement_index);
+        if (ai_row != no_component_row) {
+            self.ai_agents.writeMirroredScope(
+                ai_row,
+                metadata.level orelse 0,
+                metadata.chunk.x,
+                metadata.chunk.y,
+                metadata.tier,
+                metadata.stagger_phase,
+                metadata.always_active,
+                body.previous_position.x,
+                body.previous_position.y,
+                body.velocity.x,
+                body.velocity.y,
+            );
+        }
+        const bounds_row = self.movement_bodies.boundsRowAt(movement_index);
+        if (bounds_row != no_component_row) self.collision_bounds.setTier(bounds_row, metadata.tier);
+    }
+
+    pub const PackedColumn = enum { perception, memory, affect };
+
+    /// Points `index`'s entity slot and AI row at the packed optional-component row.
+    pub fn retiePackedRow(self: *DataSystem, column: PackedColumn, index: u32) void {
+        const entity = switch (column) {
+            .perception => self.ai_perceptions.entityAt(index),
+            .memory => self.ai_memories.entityAt(index),
+            .affect => self.ai_affects.entityAt(index),
+        };
+        const slot = &self.slots.items[@intCast(entity.index)];
+        switch (column) {
+            .perception => {
+                slot.ai_perception_index = index;
+                if (slot.ai_agent_index) |ai| self.ai_agents.setPerceptionRow(ai, index);
+            },
+            .memory => {
+                slot.ai_memory_index = index;
+                if (slot.ai_agent_index) |ai| self.ai_agents.setMemoryRow(ai, index);
+            },
+            .affect => {
+                slot.ai_affect_index = index;
+                if (slot.ai_agent_index) |ai| self.ai_agents.setAffectRow(ai, index);
+            },
+        }
+    }
+
+    /// Points each listed row's entity slot and AI component column at that row.
+    /// Scalar: each write addresses another row's slot or back-pointer.
+    pub fn retiePackedIndices(self: *DataSystem, column: PackedColumn, indices: []const u32) void {
+        const entities = switch (column) {
+            .perception => self.ai_perceptions.sliceConst().entities,
+            .memory => self.ai_memories.sliceConst().entities,
+            .affect => self.ai_affects.sliceConst().entities,
+        };
+        const ai_rows = self.ai_agents.rows.slice();
+        const ai_column = switch (column) {
+            .perception => ai_rows.items(.perception_row),
+            .memory => ai_rows.items(.memory_row),
+            .affect => ai_rows.items(.affect_row),
+        };
+        for (indices) |index| {
+            const entity = entities[index];
+            const slot = &self.slots.items[@intCast(entity.index)];
+            switch (column) {
+                .perception => slot.ai_perception_index = index,
+                .memory => slot.ai_memory_index = index,
+                .affect => slot.ai_affect_index = index,
+            }
+            if (slot.ai_agent_index) |ai| ai_column[ai] = index;
+        }
+    }
+
+    /// Points each listed AI row's entity slot and movement `ai_row` at that row.
+    /// Scalar: each write addresses another row's slot or back-pointer.
+    pub fn retieAiIndices(self: *DataSystem, indices: []const u32) void {
+        const rows = self.ai_agents.sliceConst();
+        const movement_ai = self.movement_bodies.aiRowColumn();
+        for (indices) |index| {
+            const row: usize = index;
+            const entity = rows.entities[row];
+            self.slots.items[@intCast(entity.index)].ai_agent_index = index;
+            const movement = rows.movement_row[row];
+            if (movement != no_component_row) movement_ai[movement] = index;
+        }
     }
 
     fn removeDestructibleAt(self: *DataSystem, index: usize) void {
@@ -1141,11 +1668,6 @@ const EntitySlot = struct {
     }
 };
 
-fn nextGeneration(generation: u32) u32 {
-    const next = generation +% 1;
-    return if (next == 0) 1 else next;
-}
-
 fn expectMovementBodyColumnsAligned(slice: ConstMovementBodySlice) !void {
     try std.testing.expectEqual(slice.entities.len, slice.position_x.len);
     try std.testing.expectEqual(slice.entities.len, slice.position_y.len);
@@ -1162,6 +1684,7 @@ fn expectMovementBodyColumnsAligned(slice: ConstMovementBodySlice) !void {
     try std.testing.expectEqual(slice.entities.len, slice.bounds_size_y.len);
     try std.testing.expectEqual(slice.entities.len, slice.has_collision_bounds.len);
     try std.testing.expectEqual(slice.entities.len, slice.has_ai_agent.len);
+    try std.testing.expectEqual(slice.entities.len, slice.has_world_level.len);
 }
 
 fn expectPrimitiveVisualColumnsAligned(slice: ConstPrimitiveVisualSlice) !void {
@@ -1226,10 +1749,6 @@ fn expectWorldLevelColumnsAligned(slice: ConstWorldLevelSlice) !void {
 
 const data_test_support = @import("test_support.zig");
 
-fn primitiveVisualDenseIndex(data: *const DataSystem, id: EntityId) ?usize {
-    return data_test_support.rowOf(data, id, "primitive_visual_index");
-}
-
 fn collisionBoundsDenseIndex(data: *const DataSystem, id: EntityId) ?usize {
     return data_test_support.rowOf(data, id, "collision_bounds_index");
 }
@@ -1248,8 +1767,8 @@ fn destructibleDenseIndex(data: *const DataSystem, id: EntityId) ?usize {
 
 /// Per-tier counts from an O(rows) scan of the dense scope tier column: the parity
 /// baseline for the incrementally maintained `DataSystem.tier_counts`.
-fn scanLiveTierCounts(data: *const DataSystem) [4]usize {
-    var counts = [4]usize{ 0, 0, 0, 0 };
+fn scanLiveTierCounts(data: *const DataSystem) [std.meta.tags(SimulationTier).len]usize {
+    var counts: [std.meta.tags(SimulationTier).len]usize = @splat(0);
     for (data.movement_bodies.scopeSliceConst().tier) |tier| {
         counts[@backingInt(tier)] += 1;
     }
@@ -1400,6 +1919,181 @@ test "entity generations reject stale ids after removal and reuse" {
     try std.testing.expect(!(try data.destroyEntity(first)));
 }
 
+test "createEntity fails as OutOfMemory when entity generations would wrap a free slot" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+
+    const index0 = try data.createEntity();
+    const index1 = try data.createEntity();
+    try std.testing.expectEqual(@as(u32, 0), index0.index);
+    try std.testing.expectEqual(@as(u32, 1), index1.index);
+    try std.testing.expectEqual(@as(u32, 1), index0.generation);
+    try std.testing.expectEqual(@as(u32, 1), index1.generation);
+
+    try std.testing.expect(try data.destroyEntity(index0));
+    try std.testing.expectEqual(@as(u32, 2), data.slots.items[0].generation);
+    try std.testing.expect(!data.slots.items[0].alive);
+
+    data.slots.items[1].generation = std.math.maxInt(u32);
+    const max_id = try EntityId.init(1, std.math.maxInt(u32));
+    const original = try EntityId.init(1, 1);
+    try std.testing.expect(data.isAlive(max_id));
+    try std.testing.expect(!data.isAlive(original));
+
+    try std.testing.expect(try data.destroyEntity(max_id));
+    try std.testing.expectEqual(std.math.maxInt(u32), data.slots.items[1].generation);
+    try std.testing.expectEqual(@as(?u32, 1), data.first_free_slot);
+    try std.testing.expectEqual(@as(?u32, 0), data.slots.items[1].next_free);
+    try std.testing.expectEqual(@as(?u32, null), data.slots.items[0].next_free);
+    try std.testing.expectEqual(@as(usize, 2), data.free_slot_count);
+
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+
+    try std.testing.expectError(error.OutOfMemory, data.createEntity());
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 2), data.slots.items.len);
+    try std.testing.expect(!data.slots.items[1].alive);
+    try std.testing.expectEqual(std.math.maxInt(u32), data.slots.items[1].generation);
+    try std.testing.expectEqual(@as(?u32, null), data.slots.items[1].next_free);
+    try std.testing.expectEqual(@as(?u32, 0), data.first_free_slot);
+    try std.testing.expectEqual(@as(usize, 1), data.free_slot_count);
+    try std.testing.expect(!data.isAlive(original));
+    try std.testing.expect(!data.isAlive(max_id));
+
+    const next = try data.createEntity();
+    try std.testing.expectEqual(@as(u32, 0), next.index);
+    try std.testing.expectEqual(@as(u32, 2), next.generation);
+    try std.testing.expect(data.isAlive(next));
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(!data.slots.items[1].alive);
+    try std.testing.expectEqual(std.math.maxInt(u32), data.slots.items[1].generation);
+    try std.testing.expect(!data.isAlive(original));
+}
+
+test "createEntity fails as OutOfMemory when entity generations would wrap inside a structural batch" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+
+    const birth = try data.createEntity();
+    data.slots.items[birth.index].generation = std.math.maxInt(u32);
+    const exhausted = try EntityId.init(birth.index, std.math.maxInt(u32));
+    try std.testing.expect(data.isAlive(exhausted));
+    try std.testing.expect(!data.isAlive(birth));
+
+    const free_before = data.free_slot_count;
+    const len_before = data.slots.items.len;
+    const destroy_and_create = [_]StructuralCommand{
+        .{ .destroy_entity = exhausted },
+        .{ .create_entity = .{} },
+    };
+    try std.testing.expectError(error.OutOfMemory, data.applyStructuralCommands(&destroy_and_create));
+    try std.testing.expect(data.isAlive(exhausted));
+    try std.testing.expectEqual(free_before, data.free_slot_count);
+    try std.testing.expectEqual(len_before, data.slots.items.len);
+
+    try std.testing.expect(try data.destroyEntity(exhausted));
+    const create_only = [_]StructuralCommand{
+        .{ .create_entity = .{} },
+    };
+    try std.testing.expectError(error.OutOfMemory, data.applyStructuralCommands(&create_only));
+    try std.testing.expectEqual(@as(usize, 0), data.free_slot_count);
+    try std.testing.expectEqual(len_before, data.slots.items.len);
+    try std.testing.expect(!data.isAlive(exhausted));
+
+    const created = try data.applyStructuralCommands(&create_only);
+    try std.testing.expectEqual(@as(usize, 1), created.created);
+    try std.testing.expectEqual(len_before + 1, data.slots.items.len);
+    try std.testing.expect(!data.slots.items[exhausted.index].alive);
+    try std.testing.expectEqual(std.math.maxInt(u32), data.slots.items[exhausted.index].generation);
+    try std.testing.expect(data.slots.items[1].alive);
+    try std.testing.expect(exhausted.index != 1);
+    try std.testing.expect(!data.isAlive(birth));
+    try std.testing.expect(!data.isAlive(exhausted));
+
+    var warm = DataSystem.init(std.testing.allocator);
+    defer warm.deinit();
+    const warm_entity = try warm.createEntity();
+    try std.testing.expect(warm_entity.generation < std.math.maxInt(u32));
+    const warm_len = warm.slots.items.len;
+    var scratch = StructuralPlanScratch.init(std.testing.allocator);
+    defer scratch.deinit();
+    var preparer = NullStructuralCommitPreparer{};
+    var sink = NullStructuralChangeSink{};
+    const warm_commands = [_]StructuralCommand{
+        .{ .destroy_entity = warm_entity },
+        .{ .create_entity = .{} },
+    };
+    _ = try warm.applyStructuralCommandsPrepared(&warm_commands, &scratch, &preparer, &sink);
+    try std.testing.expectEqual(warm_len, warm.slots.items.len);
+    try std.testing.expect(scratch.reuse_generations.capacity >= warm_commands.len);
+    const stack_ptr = scratch.reuse_generations.items.ptr;
+    const stack_capacity = scratch.reuse_generations.capacity;
+
+    const reused = try EntityId.init(warm_entity.index, 2);
+    try std.testing.expect(warm.isAlive(reused));
+    try scratch.projected_entities.ensureTotalCapacity(scratch.allocator, 1);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    const scratch_allocator = scratch.allocator;
+    scratch.allocator = failing.allocator();
+    defer scratch.allocator = scratch_allocator;
+
+    const warm_again = [_]StructuralCommand{
+        .{ .destroy_entity = reused },
+        .{ .create_entity = .{} },
+    };
+    _ = try warm.applyStructuralCommandsPrepared(&warm_again, &scratch, &preparer, &sink);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(warm_len, warm.slots.items.len);
+    try std.testing.expectEqual(stack_ptr, scratch.reuse_generations.items.ptr);
+    try std.testing.expectEqual(stack_capacity, scratch.reuse_generations.capacity);
+
+    _ = try warm.preflightStructuralCommands(&create_only, &scratch);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(warm_len, warm.slots.items.len);
+    try std.testing.expectEqual(stack_ptr, scratch.reuse_generations.items.ptr);
+}
+
+test "createEntity fails as OutOfMemory when a wrapped free slot is not the free-list head" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+
+    const slot_a = try data.createEntity();
+    const slot_b = try data.createEntity();
+    data.slots.items[slot_b.index].generation = std.math.maxInt(u32);
+    const exhausted = try EntityId.init(slot_b.index, std.math.maxInt(u32));
+    try std.testing.expect(data.isAlive(exhausted));
+
+    try std.testing.expect(try data.destroyEntity(exhausted));
+    try std.testing.expect(try data.destroyEntity(slot_a));
+    try std.testing.expectEqual(@as(?u32, slot_a.index), data.first_free_slot);
+    try std.testing.expectEqual(@as(?u32, slot_b.index), data.slots.items[slot_a.index].next_free);
+    const len_before = data.slots.items.len;
+
+    const creates = [_]StructuralCommand{
+        .{ .create_entity = .{} },
+        .{ .create_entity = .{} },
+    };
+    try std.testing.expectError(error.OutOfMemory, data.applyStructuralCommands(&creates));
+    try std.testing.expectEqual(@as(?u32, slot_a.index), data.first_free_slot);
+    try std.testing.expect(!data.isAlive(slot_a));
+    try std.testing.expect(!data.isAlive(exhausted));
+    try std.testing.expectEqual(@as(usize, 1), data.free_slot_count);
+    try std.testing.expect(!data.slots.items[slot_a.index].alive);
+    try std.testing.expect(!data.slots.items[slot_b.index].alive);
+    try std.testing.expectEqual(std.math.maxInt(u32), data.slots.items[slot_b.index].generation);
+    try std.testing.expectEqual(@as(?u32, null), data.slots.items[slot_a.index].next_free);
+    try std.testing.expectEqual(@as(?u32, null), data.slots.items[slot_b.index].next_free);
+    try std.testing.expectEqual(len_before, data.slots.items.len);
+}
+
 test "entity simulation metadata defaults and rejects stale ids" {
     var data = DataSystem.init(std.testing.allocator);
     defer data.deinit();
@@ -1438,7 +2132,7 @@ test "a simulation metadata write keeps the row's stagger phase and level unless
     var data = DataSystem.init(std.testing.allocator);
     defer data.deinit();
 
-    // Movement row 1's append-assigned phase is 1 % cognition_stagger_n.
+    // No grid is installed, so row 1 keeps the unsettled append placeholder, not a cell residue.
     try data.setMovementBody(try data.createEntity(), .{});
     const entity = try data.createEntity();
     try data.setMovementBody(entity, .{});
@@ -1458,8 +2152,741 @@ test "a simulation metadata write keeps the row's stagger phase and level unless
     try std.testing.expectEqual(@as(u8, 3), data_test_support.simulationMetadata(&data, entity).?.stagger_phase);
     try std.testing.expectEqual(@as(?u16, 2), data_test_support.simulationMetadata(&data, entity).?.level);
 
-    try std.testing.expectError(error.InvalidStaggerPhase, data.setSimulationMetadata(entity, .{ .stagger_phase = cognition_stagger_n }));
-    try std.testing.expectEqual(@as(u8, 3), data_test_support.simulationMetadata(&data, entity).?.stagger_phase);
+    try data.setSimulationMetadata(entity, .{ .stagger_phase = band_residue_n - 1 });
+    try std.testing.expectEqual(@as(u8, band_residue_n - 1), data_test_support.simulationMetadata(&data, entity).?.stagger_phase);
+    try std.testing.expectError(error.InvalidStaggerPhase, data.setSimulationMetadata(entity, .{ .stagger_phase = band_residue_n }));
+    try std.testing.expectEqual(@as(u8, band_residue_n - 1), data_test_support.simulationMetadata(&data, entity).?.stagger_phase);
+}
+
+fn createStaggerBody(data: *DataSystem, x: f32, y: f32, level: u16, ai: bool) !EntityId {
+    const commands = [_]StructuralCommand{
+        .{ .create_entity = .{
+            .movement_body = .{
+                .position = .{ .x = x, .y = y },
+                .previous_position = .{ .x = x, .y = y },
+            },
+            .world_level = level,
+            .ai_agent = if (ai) @as(?AiAgent, .{}) else null,
+        } },
+    };
+    const Created = struct {
+        entity: EntityId = EntityId.invalid,
+        pub fn record(self: *@This(), change: types.StructuralChange) void {
+            switch (change) {
+                .entity_created => |entity| self.entity = entity,
+                else => {},
+            }
+        }
+    };
+    var created: Created = .{};
+    _ = try data.applyStructuralCommandsWithChangeSink(&commands, &created);
+    return created.entity;
+}
+
+test "stagger phases in one cell stay spread when the spawn period shares a factor with cognition_stagger_n" {
+    const n: usize = cognition_stagger_n;
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    data.setStaggerCellGrid(32, 8, 8);
+
+    var cell0: [cognition_stagger_n]EntityId = undefined;
+    var cell0_count: usize = 0;
+    for (0..n * n) |i| {
+        // One inert at the same cell, between two AI arrivals, must not skip a residue.
+        if (i == n) _ = try createStaggerBody(&data, 0, 0, 0, false);
+        const x = @as(f32, @floatFromInt(i % n)) * 32;
+        const entity = try createStaggerBody(&data, x, 0, 0, true);
+        if (i % n == 0) {
+            cell0[cell0_count] = entity;
+            cell0_count += 1;
+        }
+    }
+    try std.testing.expectEqual(n, cell0_count);
+    for (cell0, 0..) |entity, phase| {
+        try std.testing.expectEqual(@as(u8, @intCast(phase)), data_test_support.simulationMetadata(&data, entity).?.stagger_phase);
+    }
+
+    var levels = DataSystem.init(std.testing.allocator);
+    defer levels.deinit();
+    levels.setStaggerCellGrid(32, 8, 8);
+    const level_period = 2 * n;
+    var level0: [cognition_stagger_n]EntityId = undefined;
+    var level0_count: usize = 0;
+    for (0..32) |i| {
+        const entity = try createStaggerBody(&levels, 0, 0, @intCast(i % level_period), true);
+        if (i % level_period == 0) {
+            level0[level0_count] = entity;
+            level0_count += 1;
+        }
+    }
+    try std.testing.expectEqual(n, level0_count);
+    for (level0, 0..) |entity, phase| {
+        try std.testing.expectEqual(@as(u8, @intCast(phase)), data_test_support.simulationMetadata(&levels, entity).?.stagger_phase);
+    }
+
+    const phase1 = cell0[1];
+    try std.testing.expect(try data.destroyEntity(cell0[0]));
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
+    const next = try createStaggerBody(&data, 0, 0, 0, true);
+    // Residues advance; a destroy does not recycle the freed phase. Four holders
+    // already took 0..3, so the next arrival in that cell is 4.
+    try std.testing.expectEqual(@as(u8, 4), data_test_support.simulationMetadata(&data, next).?.stagger_phase);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
+
+    try data.setSimulationMetadata(phase1, .{});
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
+    try data.setSimulationMetadata(phase1, .{ .stagger_phase = 3 });
+    try data.commitStaggerPhase(phase1);
+    try std.testing.expectEqual(@as(u8, 3), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
+    try data.setSimulationMetadata(phase1, .{});
+    try std.testing.expectEqual(@as(u8, 3), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
+
+    var singles = DataSystem.init(std.testing.allocator);
+    defer singles.deinit();
+    singles.setStaggerCellGrid(32, 8, 8);
+    for (0..2 * cognition_stagger_n) |i| {
+        const x = @as(f32, @floatFromInt(i)) * 32;
+        const entity = try createStaggerBody(&singles, x, 0, 0, true);
+        try std.testing.expectEqual(@as(u8, @intCast(i % band_residue_n)), data_test_support.simulationMetadata(&singles, entity).?.stagger_phase);
+    }
+}
+
+fn staggerAiCreate(x: f32, y: f32) StructuralCommand {
+    return .{ .create_entity = .{
+        .movement_body = .{
+            .position = .{ .x = x, .y = y },
+            .previous_position = .{ .x = x, .y = y },
+        },
+        .world_level = 0,
+        .ai_agent = .{},
+    } };
+}
+
+test "a stagger batch of two new cells leaves no entity or map entry when the second key cannot allocate" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+
+    // Warm every store the batch touches while the grid is off, so the stagger maps
+    // stay empty. The armed allocation is then the arrival table, after the level-origin table.
+    var scratch = structural.StructuralPlanScratch.init(failing.allocator());
+    defer scratch.deinit();
+    var preparer = structural.NullStructuralCommitPreparer{};
+    var sink = structural.NullStructuralChangeSink{};
+    const batch = [_]StructuralCommand{
+        staggerAiCreate(0, 0),
+        staggerAiCreate(32, 0),
+    };
+    _ = try data.applyStructuralCommandsPrepared(&batch, &scratch, &preparer, &sink);
+    const created = data.movementBodySliceConst().entities;
+    const first = created[0];
+    const second = created[1];
+    try std.testing.expect(try data.destroyEntity(first));
+    try std.testing.expect(try data.destroyEntity(second));
+    data.collision_allow_records.clearRetainingCapacity();
+    const allow_need = batch.len * 5;
+    if (data.collision_allow_records.capacity < allow_need) {
+        try data.collision_allow_records.ensureTotalCapacity(failing.allocator(), allow_need);
+    }
+
+    data.setStaggerCellGrid(32, 8, 8);
+    failing.fail_index = failing.alloc_index + 1;
+    try std.testing.expectError(error.OutOfMemory, data.applyStructuralCommandsPrepared(&batch, &scratch, &preparer, &sink));
+    try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.len());
+    try std.testing.expect(!data.isAlive(first));
+    try std.testing.expect(!data.isAlive(second));
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.level_origins.count());
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.count());
+    try std.testing.expect(data.movement_bodies.level_origins.capacity() > 0);
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.capacity());
+}
+
+test "a second stagger arrival in a cell that already has a residue allocates nothing" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+
+    const first = try createStaggerBody(&data, 0, 0, 0, true);
+    const second = try createStaggerBody(&data, 0, 0, 0, true);
+    data.setStaggerCellGrid(32, 8, 8);
+    try data.commitStaggerPhase(first);
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, first).?.stagger_phase);
+
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try data.commitStaggerPhase(second);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, second).?.stagger_phase);
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "a stagger cell drops its arrival key when its last holder is destroyed" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    data.setStaggerCellGrid(32, 8, 8);
+
+    const phase0 = try createStaggerBody(&data, 0, 0, 0, true);
+    const phase1 = try createStaggerBody(&data, 0, 0, 0, true);
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, phase0).?.stagger_phase);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+
+    try std.testing.expect(try data.destroyEntity(phase0));
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, phase1).?.stagger_phase);
+    const phase2 = try createStaggerBody(&data, 0, 0, 0, true);
+    try std.testing.expectEqual(@as(u8, 2), data_test_support.simulationMetadata(&data, phase2).?.stagger_phase);
+
+    try std.testing.expect(try data.destroyEntity(phase1));
+    try std.testing.expect(try data.destroyEntity(phase2));
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.level_origins.get(0).?);
+
+    const again = try createStaggerBody(&data, 0, 0, 0, true);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, again).?.stagger_phase);
+    try std.testing.expectEqual(@as(u32, 2), data.movement_bodies.level_origins.get(0).?);
+}
+
+test "a second stagger world keeps its own cell grid and releases without touching world 0" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    data.setStaggerCellGrid(32, 8, 8);
+    try data.setStaggerWorldGrid(1, 16, 4, 4);
+
+    const world0 = try createStaggerBody(&data, 0, 0, 0, true);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+    const phase0 = data_test_support.simulationMetadata(&data, world0).?.stagger_phase;
+
+    const direct = try data.createEntity();
+    try data.setMovementBody(direct, .{
+        .position = .{ .x = 49, .y = 0 },
+        .previous_position = .{ .x = 49, .y = 0 },
+    });
+    try data.setAiAgent(direct, .{});
+    try data.commitStaggerPhaseForWorld(direct, 1);
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, direct).?.stagger_phase);
+    const world1 = data.movement_bodies.other_worlds.getPtr(1).?;
+    try std.testing.expect(world1.arrivals.get(@as(u128, 3) << 32) != null);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+
+    try data.releaseStaggerWorld(1);
+    try std.testing.expect(!data.isAlive(direct));
+    try std.testing.expect(data.movement_bodies.other_worlds.getPtr(1) == null);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(phase0, data_test_support.simulationMetadata(&data, world0).?.stagger_phase);
+    try data.setStaggerWorldGrid(1, 8, 2, 2);
+}
+
+test "releasing one stagger world destroys only that world's holders" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+    data.setStaggerCellGrid(32, 8, 8);
+    try data.setStaggerWorldGrid(1, 16, 4, 4);
+
+    const world0 = try createStaggerBody(&data, 0, 0, 0, true);
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, world0).?.stagger_phase);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.arrival_holder_rows.items.len);
+
+    const inert = try createStaggerBody(&data, 0, 0, 0, false);
+    try std.testing.expect(data.isAlive(inert));
+    try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.arrival_holder_rows.items.len);
+
+    const first = try data.createEntity();
+    try data.setMovementBody(first, .{
+        .position = .{ .x = 49, .y = 0 },
+        .previous_position = .{ .x = 49, .y = 0 },
+    });
+    try data.setAiAgent(first, .{});
+    try data.commitStaggerPhaseForWorld(first, 1);
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, first).?.stagger_phase);
+    const world1 = data.movement_bodies.other_worlds.getPtr(1).?;
+    try std.testing.expect(world1.arrivals.get(@as(u128, 3) << 32) != null);
+
+    const second = try data.createEntity();
+    try data.setMovementBody(second, .{
+        .position = .{ .x = 0, .y = 0 },
+        .previous_position = .{ .x = 0, .y = 0 },
+    });
+    try data.setAiAgent(second, .{});
+    try data.commitStaggerPhaseForWorld(second, 1);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, second).?.stagger_phase);
+    try std.testing.expect(world1.arrivals.get(@as(u128, 0)) != null);
+    try std.testing.expectEqual(@as(u32, 2), world1.arrivals.count());
+    try std.testing.expectEqual(@as(u32, 2), world1.level_origins.get(0).?);
+    try std.testing.expectEqual(@as(usize, 2), world1.arrival_holder_rows.items.len);
+
+    // Two world-1 holders, then world 0's holder. Each destroy reserves three allow ids.
+    const allow_need = data.collision_allow_records.items.len + 3 * 3;
+    if (data.collision_allow_records.capacity < allow_need) {
+        try data.collision_allow_records.ensureTotalCapacity(failing.allocator(), allow_need);
+    }
+    failing.allocations = 0;
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+
+    try data.releaseStaggerWorld(1);
+    try std.testing.expect(!data.isAlive(first));
+    try std.testing.expect(!data.isAlive(second));
+    try std.testing.expect(data.isAlive(world0));
+    try std.testing.expect(data.isAlive(inert));
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, world0).?.stagger_phase);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+    try std.testing.expect(data.movement_bodies.other_worlds.getPtr(1) == null);
+    try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.arrival_holder_rows.items.len);
+
+    try data.releaseStaggerWorld(0);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(!data.isAlive(world0));
+    try std.testing.expect(data.isAlive(inert));
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.level_origins.count());
+    try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.arrival_holder_rows.items.len);
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.other_worlds.count());
+}
+
+test "releasing a stagger world reties the dense tail holder's row" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    data.setStaggerCellGrid(32, 8, 8);
+    try data.setStaggerWorldGrid(1, 16, 4, 4);
+
+    const world1 = try data.createEntity();
+    try data.setMovementBody(world1, .{
+        .position = .{ .x = 49, .y = 0 },
+        .previous_position = .{ .x = 49, .y = 0 },
+    });
+    try data.setAiAgent(world1, .{});
+    try data.commitStaggerPhaseForWorld(world1, 1);
+
+    const world0 = try createStaggerBody(&data, 0, 0, 0, true);
+
+    try data.releaseStaggerWorld(1);
+    try std.testing.expect(data.isAlive(world0));
+    try std.testing.expect(data.movement_bodies.other_worlds.getPtr(1) == null);
+    try std.testing.expectEqualSlices(u32, &.{0}, data.movement_bodies.arrival_holder_rows.items);
+
+    try data.releaseStaggerWorld(0);
+    try std.testing.expect(!data.isAlive(world0));
+}
+
+test "a stagger world release returns OutOfMemory before the first destroy" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+    data.setStaggerCellGrid(32, 8, 8);
+    try data.setStaggerWorldGrid(1, 16, 4, 4);
+
+    const world0 = try createStaggerBody(&data, 0, 0, 0, true);
+    const direct = try data.createEntity();
+    try data.setMovementBody(direct, .{
+        .position = .{ .x = 49, .y = 0 },
+        .previous_position = .{ .x = 49, .y = 0 },
+    });
+    try data.setAiAgent(direct, .{});
+    try data.commitStaggerPhaseForWorld(direct, 1);
+
+    data.collision_allow_records.clearAndFree(failing.allocator());
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, data.releaseStaggerWorld(1));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(data.isAlive(world0));
+    try std.testing.expect(data.isAlive(direct));
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, world0).?.stagger_phase);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.arrival_holder_rows.items.len);
+    const world1 = data.movement_bodies.other_worlds.getPtr(1).?;
+    try std.testing.expectEqual(@as(u32, 1), world1.arrivals.count());
+    try std.testing.expect(world1.arrivals.get(@as(u128, 3) << 32) != null);
+    try std.testing.expectEqual(@as(u32, 1), world1.level_origins.count());
+    try std.testing.expectEqual(@as(usize, 1), world1.arrival_holder_rows.items.len);
+    try std.testing.expectEqual(@as(usize, 0), data.collision_allow_records.items.len);
+    try std.testing.expectEqual(@as(usize, 0), data.collision_allow_records.capacity);
+}
+
+test "a stagger holder reserve failure leaves the row unsettled and inserts no arrival key" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+
+    const entity = try createStaggerBody(&data, 0, 0, 0, true);
+    data.setStaggerCellGrid(32, 8, 8);
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, data.commitStaggerPhase(entity));
+    try std.testing.expect(data.isAlive(entity));
+    try std.testing.expect(!data.movement_bodies.rows.slice().items(.stagger_settled)[0]);
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.count());
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.level_origins.count());
+    try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.arrival_holder_rows.items.len);
+}
+
+test "a structural set that first completes an unsettled AI arrival takes the cell residue" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    data.setStaggerCellGrid(32, 8, 8);
+
+    const early = try data.createEntity();
+    const later = try data.createEntity();
+    const bodies = [_]StructuralCommand{
+        .{ .set_movement_body = .{ .entity = early, .body = .{
+            .position = .{ .x = 0, .y = 0 },
+            .previous_position = .{ .x = 0, .y = 0 },
+        } } },
+        .{ .set_movement_body = .{ .entity = later, .body = .{
+            .position = .{ .x = 0, .y = 0 },
+            .previous_position = .{ .x = 0, .y = 0 },
+        } } },
+    };
+    _ = try data.applyStructuralCommands(&bodies);
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.arrivals.count());
+    try std.testing.expect(!data.movement_bodies.rows.slice().items(.stagger_settled)[1]);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, later).?.stagger_phase);
+
+    const add_ai = [_]StructuralCommand{
+        .{ .set_ai_agent = .{ .entity = later, .agent = .{} } },
+    };
+    _ = try data.applyStructuralCommands(&add_ai);
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, later).?.stagger_phase);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+
+    const ai_first = try data.createEntity();
+    try data.setAiAgent(ai_first, .{});
+    const add_body = [_]StructuralCommand{
+        .{ .set_movement_body = .{ .entity = ai_first, .body = .{
+            .position = .{ .x = 0, .y = 0 },
+            .previous_position = .{ .x = 0, .y = 0 },
+        } } },
+    };
+    _ = try data.applyStructuralCommands(&add_body);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, ai_first).?.stagger_phase);
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.arrivals.count());
+}
+
+test "a reserved stagger batch of two new cells puts both phases without allocating" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    var data = DataSystem.init(failing.allocator());
+    defer data.deinit();
+
+    var scratch = structural.StructuralPlanScratch.init(failing.allocator());
+    defer scratch.deinit();
+    var preparer = structural.NullStructuralCommitPreparer{};
+    var sink = structural.NullStructuralChangeSink{};
+    const batch = [_]StructuralCommand{
+        staggerAiCreate(0, 0),
+        staggerAiCreate(32, 0),
+    };
+    _ = try data.applyStructuralCommandsPrepared(&batch, &scratch, &preparer, &sink);
+    const warmed = data.movementBodySliceConst().entities;
+    const first = warmed[0];
+    const second = warmed[1];
+    try std.testing.expect(try data.destroyEntity(first));
+    try std.testing.expect(try data.destroyEntity(second));
+    data.collision_allow_records.clearRetainingCapacity();
+    const allow_need = batch.len * 5;
+    if (data.collision_allow_records.capacity < allow_need) {
+        try data.collision_allow_records.ensureTotalCapacity(failing.allocator(), allow_need);
+    }
+
+    data.setStaggerCellGrid(32, 8, 8);
+    try data.movement_bodies.ensureStaggerMapCapacity(failing.allocator(), batch.len);
+    failing.allocations = 0;
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    _ = try data.applyStructuralCommandsPrepared(&batch, &scratch, &preparer, &sink);
+    const created = data.movementBodySliceConst().entities;
+    try std.testing.expectEqual(@as(u8, 0), data_test_support.simulationMetadata(&data, created[0]).?.stagger_phase);
+    try std.testing.expectEqual(@as(u8, 1), data_test_support.simulationMetadata(&data, created[1]).?.stagger_phase);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "a reserved drawable batch of two visual creates links both runs without allocating" {
+    const visual: PrimitiveVisual = .{
+        .size = .{ .x = 16, .y = 16 },
+        .color = .{ .r = 0.25, .g = 0.5, .b = 0.75, .a = 1 },
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+    const creates = [_]StructuralCommand{
+        .{ .create_entity = .{ .movement_body = .{}, .primitive_visual = visual } },
+        .{ .create_entity = .{ .movement_body = .{}, .primitive_visual = visual } },
+    };
+    const Arm = struct {
+        failing: *std.testing.FailingAllocator,
+        pub fn prepare(self: *@This(), _: usize) !void {
+            self.failing.allocations = 0;
+            self.failing.fail_index = self.failing.alloc_index;
+            self.failing.resize_fail_index = self.failing.resize_index;
+        }
+    };
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+        .resize_fail_index = std.math.maxInt(usize),
+    });
+    {
+        var data = DataSystem.init(failing.allocator());
+        defer data.deinit();
+        var scratch = structural.StructuralPlanScratch.init(failing.allocator());
+        defer scratch.deinit();
+        var arm = Arm{ .failing = &failing };
+        var sink = structural.NullStructuralChangeSink{};
+        _ = try data.applyStructuralCommandsPrepared(&creates, &scratch, &arm, &sink);
+        try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+        try std.testing.expect(!failing.has_induced_failure);
+        const bodies = data.movementBodySliceConst();
+        try std.testing.expectEqual(@as(usize, 2), bodies.entities.len);
+        try std.testing.expect(data.isAlive(bodies.entities[0]));
+        try std.testing.expect(data.isAlive(bodies.entities[1]));
+        try std.testing.expect(bodies.has_primitive_visual[0]);
+        try std.testing.expect(bodies.has_primitive_visual[1]);
+        const levels = data.scopeColumnsSliceConst().level;
+        try std.testing.expectEqual(@as(u16, 0), levels[0]);
+        try std.testing.expectEqual(@as(u16, 0), levels[1]);
+        const run_index = data.movement_bodies.drawableRunIndex(0, 0, 0).?;
+        try std.testing.expectEqual(@as(usize, 2), data.movement_bodies.drawableRunLength(run_index));
+        const drawn = data.movement_bodies.drawableRunSlice(run_index);
+        try std.testing.expect(drawn.entity[0].eql(bodies.entities[0]));
+        try std.testing.expect(drawn.entity[1].eql(bodies.entities[1]));
+    }
+
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    {
+        var data = DataSystem.init(failing.allocator());
+        defer data.deinit();
+        const entity = try data.createEntity();
+        try data.setMovementBody(entity, .{});
+        try data.setPrimitiveVisual(entity, visual);
+        try data.setWorldLevel(entity, 0);
+        var scratch = structural.StructuralPlanScratch.init(failing.allocator());
+        defer scratch.deinit();
+        var arm = Arm{ .failing = &failing };
+        var sink = structural.NullStructuralChangeSink{};
+        const move = [_]StructuralCommand{
+            .{ .set_world_level = .{ .entity = entity, .level = 4 } },
+        };
+        _ = try data.applyStructuralCommandsPrepared(&move, &scratch, &arm, &sink);
+        try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(@as(?u16, 4), data.worldLevelConst(entity));
+        try std.testing.expectEqual(@as(u16, 4), data.scopeColumnsSliceConst().level[0]);
+        const run_index = data.movement_bodies.drawableRunIndex(4, 0, 0).?;
+        try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.drawableRunLength(run_index));
+        try std.testing.expect(data.movement_bodies.drawableRunSlice(run_index).entity[0].eql(entity));
+    }
+
+    var failures: usize = 0;
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        const entity = try data.createEntity();
+        try data.setPrimitiveVisual(entity, visual);
+        try data.setMovementBody(entity, .{});
+        try data.setWorldLevel(entity, 0);
+        const mask = data.componentMaskFor(entity);
+        const row = data.movementBodyDenseIndex(entity).?;
+        const scope_level = data.scopeColumnsSliceConst().level[row];
+        const level0 = data.movement_bodies.drawableRunIndex(0, 0, 0).?;
+        try std.testing.expect(data.movement_bodies.drawableRunIndex(1, 0, 0) != null);
+        try std.testing.expectEqual(@as(usize, 1), data.movementBodySliceConst().entities.len);
+        try std.testing.expect(data.movement_bodies.drawableRunSlice(level0).entity[0].eql(entity));
+
+        const original = data.allocator;
+        var loop_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        data.allocator = loop_failing.allocator();
+        defer data.allocator = original;
+        var scratch = structural.StructuralPlanScratch.init(loop_failing.allocator());
+        defer scratch.deinit();
+        var preparer = structural.NullStructuralCommitPreparer{};
+        var sink = structural.NullStructuralChangeSink{};
+        if (data.applyStructuralCommandsPrepared(&creates, &scratch, &preparer, &sink)) |_| {
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            try std.testing.expect(data.isAlive(entity));
+            try std.testing.expectEqual(mask, data.componentMaskFor(entity));
+            try std.testing.expectEqual(scope_level, data.scopeColumnsSliceConst().level[row]);
+            try std.testing.expectEqual(level0, data.movement_bodies.drawableRunIndex(0, 0, 0).?);
+            try std.testing.expect(data.movement_bodies.drawableRunSlice(level0).entity[0].eql(entity));
+            try std.testing.expect(data.movement_bodies.drawableRunIndex(1, 0, 0) != null);
+            try std.testing.expectEqual(@as(usize, 1), data.movementBodySliceConst().entities.len);
+        }
+    }
+    if (failures == 0) return error.TestUnexpectedResult;
+}
+
+test "a level-1 place keeps the drawable spare" {
+    const visual = testVisual();
+    {
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        const anchor = try data.createEntity();
+        try data.setMovementBody(anchor, .{});
+        try data.setPrimitiveVisual(anchor, visual);
+        const placer = try data.createEntity();
+        try data.setMovementBody(placer, .{});
+        try data.setWorldLevel(placer, 1);
+        const placer_row = data.movementBodyDenseIndex(placer).?;
+        try std.testing.expectEqual(@as(u16, 1), data.scopeColumnsSliceConst().level[placer_row]);
+        try std.testing.expect(!data.movementBodySliceConst().has_primitive_visual[placer_row]);
+        try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.drawableReservedExtra(1, 0, 0));
+
+        var scratch = StructuralPlanScratch.init(std.testing.allocator);
+        defer scratch.deinit();
+        var preparer = structural.NullStructuralCommitPreparer{};
+        var sink = structural.NullStructuralChangeSink{};
+        const place = [_]StructuralCommand{
+            .{ .set_primitive_visual = .{ .entity = placer, .visual = visual } },
+        };
+        _ = try data.applyStructuralCommandsPrepared(&place, &scratch, &preparer, &sink);
+        try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.drawableReservedExtra(1, 0, 0));
+        const run_index = data.movement_bodies.drawableRunIndex(1, 0, 0).?;
+        try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.drawableRunLength(run_index));
+        try std.testing.expect(data.movement_bodies.drawableRunSlice(run_index).entity[0].eql(placer));
+    }
+    {
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        const level0 = try data.createEntity();
+        try data.setMovementBody(level0, .{});
+        const level1 = try data.createEntity();
+        try data.setMovementBody(level1, .{});
+        try data.setWorldLevel(level1, 1);
+        const level1_row = data.movementBodyDenseIndex(level1).?;
+        try std.testing.expectEqual(@as(u16, 1), data.scopeColumnsSliceConst().level[level1_row]);
+        try std.testing.expect(!data.movementBodySliceConst().has_primitive_visual[level1_row]);
+        try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.drawableReservedExtra(1, 0, 0));
+
+        var scratch = StructuralPlanScratch.init(std.testing.allocator);
+        defer scratch.deinit();
+        var preparer = structural.NullStructuralCommitPreparer{};
+        var sink = structural.NullStructuralChangeSink{};
+        const places = [_]StructuralCommand{
+            .{ .set_primitive_visual = .{ .entity = level0, .visual = visual } },
+            .{ .set_primitive_visual = .{ .entity = level1, .visual = visual } },
+        };
+        _ = try data.applyStructuralCommandsPrepared(&places, &scratch, &preparer, &sink);
+        try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.drawableReservedExtra(1, 0, 0));
+        const run_index = data.movement_bodies.drawableRunIndex(1, 0, 0).?;
+        try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.drawableRunLength(run_index));
+        try std.testing.expect(data.movement_bodies.drawableRunSlice(run_index).entity[0].eql(level1));
+    }
+}
+
+test "neighbor drawable reserves leave when the rows leave the chunk and are destroyed" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const visual = testVisual();
+    var entities: [3]EntityId = undefined;
+    for (&entities) |*entity| {
+        entity.* = try data.createEntity();
+        try data.setMovementBody(entity.*, .{});
+        try data.setPrimitiveVisual(entity.*, visual);
+    }
+    // A new row is level 0, chunk (0, 0). Each visual holds the empty level-1 run.
+    try std.testing.expect(data.movement_bodies.drawableRunIndex(1, 0, 0) != null);
+
+    for (entities) |entity| {
+        try data.setSimulationMetadata(entity, .{ .chunk = .{ .x = 1, .y = 0 } });
+    }
+    try std.testing.expect(data.movement_bodies.drawableRunIndex(1, 0, 0) == null);
+    for (entities) |entity| try std.testing.expect(try data.destroyEntity(entity));
+    try std.testing.expect(data.movement_bodies.drawableRunIndex(1, 0, 0) == null);
+}
+
+test "a neighbor drawable retarget does not consume another row's slot" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const visual = testVisual();
+    const row_b = try data.createEntity();
+    try data.setMovementBody(row_b, .{});
+    try data.setPrimitiveVisual(row_b, visual);
+    const row_a = try data.createEntity();
+    try data.setMovementBody(row_a, .{});
+    try data.setPrimitiveVisual(row_a, visual);
+    try data.setSimulationMetadata(row_a, .{ .chunk = .{ .x = 3, .y = 0 } });
+    try data.setWorldLevel(row_a, 0);
+
+    const held = data.movement_bodies.drawableReservedExtra(1, 0, 0);
+    const held_run = data.movement_bodies.drawableRunIndex(1, 0, 0).?;
+    try std.testing.expectEqual(@as(u32, 1), held);
+
+    // Level change in A's chunk spends A's own neighbor slot and does not allocate.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = 0,
+        .resize_fail_index = 0,
+    });
+    const original = data.allocator;
+    data.allocator = failing.allocator();
+    try data.setWorldLevel(row_a, 1);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expect(!failing.has_induced_failure);
+    data.allocator = original;
+    try std.testing.expectEqual(held, data.movement_bodies.drawableReservedExtra(1, 0, 0));
+    try std.testing.expectEqual(held_run, data.movement_bodies.drawableRunIndex(1, 0, 0).?);
+
+    // Retarget onto the key B holds. B's slot stays; A does not spend it.
+    try data.setSimulationMetadata(row_a, .{ .chunk = .{ .x = 0, .y = 0 } });
+    try std.testing.expectEqual(held, data.movement_bodies.drawableReservedExtra(1, 0, 0));
+    try std.testing.expectEqual(held_run, data.movement_bodies.drawableRunIndex(1, 0, 0).?);
+    const run = data.movement_bodies.drawableRunSlice(held_run);
+    const row_a_index = data.movementBodyDenseIndex(row_a).?;
+    var found = false;
+    for (run.movement_index) |movement_index| found = found or movement_index == row_a_index;
+    try std.testing.expect(found);
+    try std.testing.expectEqual(@as(u16, 0), data.scopeColumnsSliceConst().level[data.movementBodyDenseIndex(row_b).?]);
+}
+
+test "a structural level change twice does not spend another row's neighbor hold" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const visual = testVisual();
+    const row_b = try data.createEntity();
+    try data.setMovementBody(row_b, .{});
+    try data.setPrimitiveVisual(row_b, visual);
+    const held = data.movement_bodies.drawableReservedExtra(1, 0, 0);
+    const held_run = data.movement_bodies.drawableRunIndex(1, 0, 0).?;
+    try std.testing.expectEqual(@as(u32, 1), held);
+
+    const row_a = try data.createEntity();
+    try data.setMovementBody(row_a, .{});
+    try data.setPrimitiveVisual(row_a, visual);
+    try std.testing.expectEqual(@as(u32, 2), data.movement_bodies.drawableReservedExtra(1, 0, 0));
+
+    const batch = [_]StructuralCommand{
+        .{ .set_world_level = .{ .entity = row_a, .level = 4 } },
+        .{ .set_world_level = .{ .entity = row_a, .level = 1 } },
+    };
+    _ = try data.applyStructuralCommands(&batch);
+
+    try std.testing.expectEqual(held, data.movement_bodies.drawableReservedExtra(1, 0, 0));
+    try std.testing.expectEqual(held_run, data.movement_bodies.drawableRunIndex(1, 0, 0).?);
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.drawablePendingExtra(1, 0, 0));
+    try std.testing.expectEqual(@as(u16, 0), data.scopeColumnsSliceConst().level[data.movementBodyDenseIndex(row_b).?]);
+    try std.testing.expectEqual(@as(u16, 1), data.scopeColumnsSliceConst().level[data.movementBodyDenseIndex(row_a).?]);
 }
 
 test "a simulation metadata write takes the level from the entity's world level row" {
@@ -1544,7 +2971,7 @@ test "full active scope stats count tiers and current stage slices" {
     try std.testing.expectEqual(@as(usize, 2), stats.dormant_entities);
     try std.testing.expectEqual(@as(usize, 1), stats.locomotion_entities);
     try std.testing.expectEqual(@as(usize, 1), stats.cognition_entities);
-    try std.testing.expectEqual(data.movementBodySliceConst().entities.len, stats.movement_stage_entities);
+    try std.testing.expectEqual(@as(usize, 2), stats.movement_stage_entities);
     try std.testing.expectEqual(@as(usize, 2), data.collisionBoundsSliceConst().entities.len);
     try std.testing.expectEqual(@as(usize, 1), stats.collision_stage_entities);
     try std.testing.expectEqual(data.collisionResponseSliceConst().entities.len, stats.collision_response_stage_entities);
@@ -1569,6 +2996,31 @@ test "entity free slot count tracks destroy reuse and reset" {
 
     data.clearRetainingCapacity();
     try std.testing.expectEqual(data.slots.items.len, data.free_slot_count);
+}
+
+test "prefix removal leaves suffix rows in the suffix" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const walker = try data.createEntity();
+    try data.setMovementBody(walker, .{ .velocity = .{ .x = 1, .y = 0 } });
+    try data.setCollisionResponse(walker, .{ .mobility = .dynamic });
+    const left = try data.createEntity();
+    try data.setMovementBody(left, .{});
+    try data.setCollisionResponse(left, .{ .mobility = .static });
+    const right = try data.createEntity();
+    try data.setMovementBody(right, .{});
+    try data.setCollisionResponse(right, .{ .mobility = .static });
+    try data.setSimulationTier(left, .locomotion);
+    try data.setSimulationTier(right, .locomotion);
+    try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.advancing);
+    try std.testing.expectEqual(@as(usize, 0), data.movementBodyDenseIndex(walker).?);
+    try std.testing.expectEqual(@as(usize, 1), data.movementBodyDenseIndex(left).?);
+    try std.testing.expectEqual(@as(usize, 2), data.movementBodyDenseIndex(right).?);
+    try std.testing.expect(try data.destroyEntity(walker));
+    try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.advancing);
+    try std.testing.expectEqual(@as(usize, 2), data.movementBodySliceConst().entities.len);
+    try std.testing.expectEqual(@as(usize, 0), data.movementBodyDenseIndex(right).?);
+    try std.testing.expectEqual(@as(usize, 1), data.movementBodyDenseIndex(left).?);
 }
 
 test "movement body store is row aligned and compact after removal" {
@@ -1602,6 +3054,42 @@ test "movement body store is row aligned and compact after removal" {
         try std.testing.expectEqual(expected + 50, slice.velocity_y[index]);
         try std.testing.expectEqual(expected + 60, slice.speed[index]);
     }
+}
+
+test "removeMovementBodyAt reties a non-tail row that shares the drawable run" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+
+    const visual: PrimitiveVisual = .{
+        .size = .{ .x = 1, .y = 1 },
+        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+    const first = try data.createEntity();
+    const second = try data.createEntity();
+    const third = try data.createEntity();
+    try data.setMovementBody(first, .{});
+    try data.setMovementBody(second, .{});
+    try data.setMovementBody(third, .{});
+    try data.setPrimitiveVisual(first, visual);
+    try data.setPrimitiveVisual(second, visual);
+    try data.setPrimitiveVisual(third, visual);
+
+    // `second` is not the tail. The tail `third` shares its drawable run, so removal
+    // swap-removes that tail into `second`'s row and must retie the run entry.
+    try std.testing.expect(try data.destroyEntity(second));
+
+    const run_index = data.movement_bodies.drawableRunIndex(0, 0, 0).?;
+    const run = data.movement_bodies.drawableRunSlice(run_index);
+    try std.testing.expectEqual(@as(usize, 2), run.entity.len);
+    const movement = data.movementBodySliceConst();
+    for (run.entity, run.movement_index) |entity, movement_index| {
+        try std.testing.expect(movement_index < movement.entities.len);
+        try std.testing.expect(movement.entities[movement_index].eql(entity));
+    }
+    try std.testing.expect(data.movementBodyConst(first) != null);
+    try std.testing.expect(data.movementBodyConst(third) != null);
+    try std.testing.expect(data.movementBodyConst(second) == null);
 }
 
 test "movement body ingress rejects invalid payloads without mutating existing rows" {
@@ -1761,27 +3249,6 @@ test "a static obstacle resolves only for a live slot with body, bounds, and a s
     try std.testing.expect(data.staticObstacle(reused, refreshed).?.entity.eql(reused));
 }
 
-test "movementVisualDenseIndices resolves both rows from one slot lookup" {
-    var data = DataSystem.init(std.testing.allocator);
-    defer data.deinit();
-
-    const entity = try data.createEntity();
-    try data.setMovementBody(entity, testBody(1));
-    try std.testing.expect(data.movementVisualDenseIndices(entity) == null);
-
-    try data.setPrimitiveVisual(entity, .{
-        .size = .{ .x = 16, .y = 16 },
-        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
-        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-    });
-    const indices = data.movementVisualDenseIndices(entity).?;
-    try std.testing.expectEqual(@as(usize, 0), indices.movement);
-    try std.testing.expectEqual(@as(usize, 0), indices.visual);
-    try std.testing.expectEqual(data.movementBodyDenseIndex(entity).?, indices.movement);
-    try std.testing.expectEqual(primitiveVisualDenseIndex(&data, entity).?, indices.visual);
-    try std.testing.expect(data.movementVisualDenseIndices(EntityId.invalid) == null);
-}
-
 test "movementSteeringDenseIndices resolves both rows from one slot lookup" {
     var data = DataSystem.init(std.testing.allocator);
     defer data.deinit();
@@ -1799,52 +3266,6 @@ test "movementSteeringDenseIndices resolves both rows from one slot lookup" {
     try std.testing.expect(data.movementSteeringDenseIndices(EntityId.invalid) == null);
 }
 
-test "render collect indices resolve drawable rows from movement dense index" {
-    var data = DataSystem.init(std.testing.allocator);
-    defer data.deinit();
-
-    const entity = try data.createEntity();
-    try data.setMovementBody(entity, testBody(1));
-    try data.setFacing(entity, .{ .direction = .left });
-    try data.setPrimitiveVisual(entity, .{
-        .size = .{ .x = 16, .y = 16 },
-        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
-        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
-    });
-    try data.setAssetReference(entity, .{ .sprite = .demo_tile });
-
-    const indices = data.renderCollectIndicesForMovement(
-        data.movementBodySliceConst(),
-        0,
-        data.primitiveVisualSliceConst().entities.len,
-    ).?;
-    try std.testing.expectEqual(@as(usize, 0), indices.visual_index);
-    try std.testing.expect(indices.asset_ref_index != null);
-    try std.testing.expect(indices.facing_index != null);
-
-    const movement_only = try data.createEntity();
-    try data.setMovementBody(movement_only, testBody(2));
-    try std.testing.expect(!data.movementBodySliceConst().has_primitive_visual[1]);
-    try std.testing.expect(data.renderCollectIndicesForMovement(
-        data.movementBodySliceConst(),
-        1,
-        data.primitiveVisualSliceConst().entities.len,
-    ) == null);
-    try std.testing.expect(data.renderCollectIndicesForMovement(
-        data.movementBodySliceConst(),
-        99,
-        data.primitiveVisualSliceConst().entities.len,
-    ) == null);
-
-    _ = try data.destroyEntity(entity);
-    try std.testing.expect(data.renderCollectIndicesForMovement(
-        data.movementBodySliceConst(),
-        0,
-        data.primitiveVisualSliceConst().entities.len,
-    ) == null);
-    try std.testing.expect(data.movementBodySliceConst().entities.len == 1);
-}
-
 // Expects `id`'s movement row to mirror its collision bounds (zero without) and AI membership.
 fn expectBoundsAndAiMirrored(data: *const DataSystem, id: EntityId) !void {
     const row = data.movementBodyDenseIndex(id).?;
@@ -1856,6 +3277,7 @@ fn expectBoundsAndAiMirrored(data: *const DataSystem, id: EntityId) !void {
     try std.testing.expectEqual(bounds.size.x, movement.bounds_size_x[row]);
     try std.testing.expectEqual(bounds.size.y, movement.bounds_size_y[row]);
     try std.testing.expectEqual(data.hasComponents(id, component_masks.ai_agent), movement.has_ai_agent[row]);
+    try std.testing.expectEqual(data.worldLevelConst(id) != null, movement.has_world_level[row]);
 }
 
 test "movement rows mirror collision bounds and AI membership through bounds set, movement append, AI append, and destroy" {
@@ -1866,12 +3288,15 @@ test "movement rows mirror collision bounds and AI membership through bounds set
     const early = try data.createEntity();
     try data.setCollisionBounds(early, .{ .offset = .{ .x = 2, .y = 3 }, .size = .{ .x = 10, .y = 12 } });
     try data.setAiAgent(early, .{});
+    try data.setWorldLevel(early, 3);
     try data.setMovementBody(early, testBody(1));
     try expectBoundsAndAiMirrored(&data, early);
 
     // Body first: the bounds append, the bounds rewrite, and the AI append each write the row.
     const late = try data.createEntity();
     try data.setMovementBody(late, testBody(2));
+    try expectBoundsAndAiMirrored(&data, late);
+    try data.setWorldLevel(late, 1);
     try expectBoundsAndAiMirrored(&data, late);
     try data.setCollisionBounds(late, .{ .size = .{ .x = 4, .y = 5 } });
     try expectBoundsAndAiMirrored(&data, late);
@@ -1910,11 +3335,112 @@ test "setMovementBody syncs has_primitive_visual when the visual row already exi
     try data.setMovementBody(entity, testBody(1));
 
     try std.testing.expect(data.movementBodySliceConst().has_primitive_visual[0]);
-    try std.testing.expect(data.renderCollectIndicesForMovement(
-        data.movementBodySliceConst(),
-        0,
-        data.primitiveVisualSliceConst().entities.len,
-    ) != null);
+    const run_index = data.movement_bodies.drawableRunIndex(0, 0, 0).?;
+    try std.testing.expectEqual(@as(f32, 16), data.movement_bodies.drawableRunSlice(run_index).size_x[0]);
+}
+
+test "setMovementBody keeps the level-0 run size and color when the level-2 retarget reserve fails" {
+    const color_r: f32 = 0.25;
+    const color_g: f32 = 0.5;
+    const color_b: f32 = 0.75;
+    const color_a: f32 = 1;
+    const visual: PrimitiveVisual = .{
+        .size = .{ .x = 16, .y = 16 },
+        .color = .{ .r = color_r, .g = color_g, .b = color_b, .a = color_a },
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+
+    // `placeDrawable` reserves level 1 with the level-0 link, then the mirror writes this
+    // size and color. The next allocation is the level-2 retarget reserve. An earlier
+    // failure still has the row defaults, so it is not this case.
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        const entity = try data.createEntity();
+        try data.setPrimitiveVisual(entity, visual);
+        try data.setWorldLevel(entity, 2);
+
+        const original = data.allocator;
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        data.allocator = failing.allocator();
+        defer data.allocator = original;
+
+        if (data.setMovementBody(entity, .{})) |_| {
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+
+        const run_index = data.movement_bodies.drawableRunIndex(0, 0, 0) orelse continue;
+        const run = data.movement_bodies.drawableRunSlice(run_index);
+        const mirrored = run.entity.len == 1 and run.entity[0].eql(entity) and
+            run.size_x[0] == 16 and run.size_y[0] == 16 and
+            run.color_r[0] == color_r and run.color_g[0] == color_g and
+            run.color_b[0] == color_b and run.color_a[0] == color_a;
+        if (!mirrored) continue;
+
+        try std.testing.expect(data.movement_bodies.drawableRunIndex(2, 0, 0) == null);
+        try std.testing.expectEqual(@as(u16, 0), data.scopeColumnsSliceConst().level[0]);
+        try std.testing.expectEqual(@as(u16, 2), data.worldLevelConst(entity).?);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "movement rows mirror world level after a retried setMovementBody" {
+    const color_r: f32 = 0.25;
+    const color_g: f32 = 0.5;
+    const color_b: f32 = 0.75;
+    const color_a: f32 = 1;
+    const visual: PrimitiveVisual = .{
+        .size = .{ .x = 16, .y = 16 },
+        .color = .{ .r = color_r, .g = color_g, .b = color_b, .a = color_a },
+        .marker_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    };
+
+    // `placeDrawable` links level 0 and the mirror writes this size and color. The next
+    // allocation is the level-3 retarget. An earlier failure has no mirrored run.
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var data = DataSystem.init(std.testing.allocator);
+        defer data.deinit();
+        const entity = try data.createEntity();
+        try data.setPrimitiveVisual(entity, visual);
+        try data.setWorldLevel(entity, 3);
+
+        const original = data.allocator;
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        data.allocator = failing.allocator();
+        defer data.allocator = original;
+
+        if (data.setMovementBody(entity, .{})) |_| {
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+
+        const run_index = data.movement_bodies.drawableRunIndex(0, 0, 0) orelse continue;
+        const run = data.movement_bodies.drawableRunSlice(run_index);
+        const mirrored = run.entity.len == 1 and run.entity[0].eql(entity) and
+            run.size_x[0] == 16 and run.size_y[0] == 16 and
+            run.color_r[0] == color_r and run.color_g[0] == color_g and
+            run.color_b[0] == color_b and run.color_a[0] == color_a;
+        if (!mirrored) continue;
+        if (data.movement_bodies.drawableRunIndex(3, 0, 0) != null) continue;
+
+        try std.testing.expectEqual(@as(?u16, 3), data.worldLevelConst(entity));
+        try std.testing.expect(!data.movementBodySliceConst().has_world_level[0]);
+        try std.testing.expectEqual(@as(u16, 0), data.scopeColumnsSliceConst().level[0]);
+
+        data.allocator = original;
+        try data.setMovementBody(entity, .{});
+        try std.testing.expect(data.movementBodySliceConst().has_world_level[0]);
+        try std.testing.expectEqual(@as(u16, 3), data.scopeColumnsSliceConst().level[0]);
+        try std.testing.expectEqual(@as(?u16, 3), data.worldLevelConst(entity));
+        return;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "movement body columns can be loaded directly through simd helpers" {
@@ -1968,8 +3494,8 @@ test "destroying an entity removes every attached data row" {
 
     try std.testing.expect(try data.destroyEntity(entity));
     try std.testing.expectEqual(@as(usize, 0), data.movementBodySliceConst().entities.len);
-    try std.testing.expectEqual(@as(usize, 0), data.facingSliceConst().entities.len);
-    try std.testing.expectEqual(@as(usize, 0), data.primitiveVisualSliceConst().entities.len);
+    try std.testing.expectEqual(@as(usize, 0), data.facings.len());
+    try std.testing.expectEqual(@as(usize, 0), data.primitive_visuals.sliceConst().entities.len);
     try std.testing.expectEqual(@as(usize, 0), data.assetReferenceSliceConst().entities.len);
     try std.testing.expectEqual(@as(usize, 0), data.collisionBoundsSliceConst().entities.len);
     try std.testing.expectEqual(@as(usize, 0), data.collisionResponseSliceConst().entities.len);
@@ -1989,7 +3515,7 @@ test "primitive visual store is columnar and compact after removal" {
 
     try std.testing.expect(try data.destroyEntity(second));
 
-    const slice = data.primitiveVisualSliceConst();
+    const slice = data.primitive_visuals.sliceConst();
     try expectPrimitiveVisualColumnsAligned(slice);
     try std.testing.expectEqual(@as(usize, 2), slice.entities.len);
     for (slice.entities, 0..) |entity, index| {
@@ -2384,6 +3910,73 @@ test "structural commands prevalidate ai agents before mutating" {
     try std.testing.expectEqual(@as(usize, 1), data.movementBodySliceConst().entities.len);
 }
 
+test "validateAiAgent rejects a create template outside the gain bounds and a later read sees only an accepted payload" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+
+    const existing = try data.createEntity();
+    try data.setMovementBody(existing, testBody(1));
+
+    try std.testing.expectError(error.InvalidAiAgent, data.setAiAgent(existing, .{ .last_score = std.math.nan(f32) }));
+    try std.testing.expectError(error.InvalidAiAgent, data.setAiAgent(existing, .{ .commitment_remaining = 601 }));
+    try std.testing.expectError(error.InvalidAiAgent, data.setAiAgent(existing, .{ .sticky_bonus = max_ai_gain + 1.0 }));
+    try std.testing.expect(data_test_support.aiAgent(&data, existing) == null);
+    try std.testing.expectEqual(@as(usize, 0), data.aiAgentSliceConst().entities.len);
+
+    try data.setAiAgent(existing, .{
+        .last_score = max_ai_gain,
+        .commitment_remaining = 600,
+        .sticky_bonus = max_ai_gain,
+    });
+    const accepted = data_test_support.aiAgent(&data, existing).?;
+    try std.testing.expectEqual(max_ai_gain, accepted.last_score);
+    try std.testing.expectEqual(@as(u16, 600), accepted.commitment_remaining);
+    try std.testing.expectEqual(max_ai_gain, accepted.sticky_bonus);
+
+    try std.testing.expectError(error.InvalidAiAgent, data.setAiAgent(existing, .{ .sticky_bonus = max_ai_gain + 1.0 }));
+    const kept = data_test_support.aiAgent(&data, existing).?;
+    try std.testing.expectEqual(max_ai_gain, kept.last_score);
+    try std.testing.expectEqual(@as(u16, 600), kept.commitment_remaining);
+    try std.testing.expectEqual(max_ai_gain, kept.sticky_bonus);
+
+    const outside = [_]AiAgent{
+        .{ .last_score = std.math.nan(f32) },
+        .{ .commitment_remaining = 601 },
+        .{ .sticky_bonus = max_ai_gain + 1.0 },
+    };
+    for (outside) |agent| {
+        const commands = [_]StructuralCommand{
+            .{ .set_movement_body = .{ .entity = existing, .body = testBody(99) } },
+            .{ .create_entity = .{
+                .movement_body = testBody(2),
+                .ai_agent = agent,
+            } },
+        };
+        try std.testing.expectError(error.InvalidAiAgent, data.applyStructuralCommands(&commands));
+        try std.testing.expectEqual(@as(f32, 1), data.movementBodyConst(existing).?.position.x);
+        try std.testing.expectEqual(@as(usize, 1), data.movementBodySliceConst().entities.len);
+        try std.testing.expectEqual(@as(usize, 1), data.aiAgentSliceConst().entities.len);
+    }
+
+    const created_commands = [_]StructuralCommand{
+        .{ .create_entity = .{
+            .movement_body = testBody(2),
+            .ai_agent = .{
+                .last_score = max_ai_gain,
+                .commitment_remaining = 600,
+                .sticky_bonus = max_ai_gain,
+            },
+        } },
+    };
+    _ = try data.applyStructuralCommands(&created_commands);
+    const movement = data.movementBodySliceConst().entities;
+    const created = if (movement[0].eql(existing)) movement[1] else movement[0];
+    const created_agent = data_test_support.aiAgent(&data, created).?;
+    try std.testing.expectEqual(max_ai_gain, created_agent.last_score);
+    try std.testing.expectEqual(@as(u16, 600), created_agent.commitment_remaining);
+    try std.testing.expectEqual(max_ai_gain, created_agent.sticky_bonus);
+}
+
 test "structural commands prevalidate steering agents before mutating" {
     var data = DataSystem.init(std.testing.allocator);
     defer data.deinit();
@@ -2430,7 +4023,7 @@ test "structural commands prevalidate movement and primitive visuals before muta
     };
     try std.testing.expectError(error.InvalidPrimitiveVisual, data.applyStructuralCommands(&visual_commands));
     try std.testing.expectEqual(@as(f32, 8), data.primitiveVisualConst(existing).?.size.x);
-    try std.testing.expectEqual(@as(usize, 1), data.primitiveVisualSliceConst().entities.len);
+    try std.testing.expectEqual(@as(usize, 1), data.primitive_visuals.sliceConst().entities.len);
 }
 
 test "structural commands reserve capacity before mutating" {
@@ -2461,7 +4054,7 @@ test "structural commands reserve capacity before mutating" {
     try std.testing.expectError(error.OutOfMemory, data.preflightStructuralCommands(commands.items, &scratch));
     try std.testing.expectEqual(@as(f32, 1), data.movementBodyConst(existing).?.position.x);
     try std.testing.expectEqual(@as(usize, 1), data.movementBodySliceConst().entities.len);
-    try std.testing.expectEqual(@as(usize, 0), data.primitiveVisualSliceConst().entities.len);
+    try std.testing.expectEqual(@as(usize, 0), data.primitive_visuals.sliceConst().entities.len);
     try std.testing.expectEqual(@as(usize, 0), data.collisionBoundsSliceConst().entities.len);
 }
 
@@ -2524,7 +4117,7 @@ test "structural command preflight counts duplicate component sets once" {
     var preparer = NullStructuralCommitPreparer{};
     const stats = try data.applyStructuralCommandsPrepared(&commands, &scratch, &preparer, &sink);
     try std.testing.expectEqual(@as(usize, 2), stats.components_set);
-    try std.testing.expectEqual(@as(usize, 1), data.primitiveVisualSliceConst().entities.len);
+    try std.testing.expectEqual(@as(usize, 1), data.primitive_visuals.sliceConst().entities.len);
     try std.testing.expectEqual(@as(f32, 32), data.primitiveVisualConst(target).?.size.x);
 }
 
@@ -2633,10 +4226,11 @@ test "incremental tier counts track create, destroy, metadata change, and reset"
     try std.testing.expectEqual(scan[@backingInt(SimulationTier.kinematic)], stats.kinematic_entities);
     try std.testing.expectEqual(scan[@backingInt(SimulationTier.locomotion)], stats.locomotion_entities);
     try std.testing.expectEqual(scan[@backingInt(SimulationTier.cognition)], stats.cognition_entities);
+    try std.testing.expectEqual(scan[@backingInt(SimulationTier.lowest)], stats.lowest_entities);
     try std.testing.expectEqual(@as(usize, 3), stats.total_entities);
 
     data.clearRetainingCapacity();
-    try std.testing.expectEqual([4]usize{ 0, 0, 0, 0 }, data.tier_counts);
+    try std.testing.expectEqual(@as([std.meta.tags(SimulationTier).len]usize, @splat(0)), data.tier_counts);
     try std.testing.expectEqual(@as(usize, 0), data.simulationScopeStatsFullActive().total_entities);
 }
 
@@ -2725,6 +4319,87 @@ test "a movement body append then a failed set leaves the entity not alive" {
     try std.testing.expect(!data.isAlive(entity));
     try std.testing.expectEqual(@as(?usize, null), data.movementBodyDenseIndex(entity));
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+}
+
+test "setSimulationMetadata to dormant parks a prefix row" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+
+    const entity = try data.createEntity();
+    try data.setMovementBody(entity, .{
+        .position = .{ .x = 12, .y = 34 },
+        .velocity = .{ .x = 5, .y = -3 },
+    });
+    try std.testing.expectEqual(@as(usize, 1), data.movement_bodies.advancing);
+    try std.testing.expect(data.aiAgentSliceConst().entities.len == 0);
+    try std.testing.expect(data.steeringAgentSliceConst().entities.len == 0);
+    try std.testing.expect(data.collisionResponseSliceConst().entities.len == 0);
+
+    try data.setSimulationMetadata(entity, .{ .tier = .dormant });
+    try std.testing.expectEqual(@as(usize, 0), data.movement_bodies.advancing);
+    const body = data.movementBodyConst(entity).?;
+    try std.testing.expectEqual(@as(f32, 12), body.position.x);
+    try std.testing.expectEqual(@as(f32, 34), body.position.y);
+}
+
+test "removing a non-boundary prefix row with three allow slots allocates nothing" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const prefix = try data.createEntity();
+    const boundary = try data.createEntity();
+    const suffix = try data.createEntity();
+    try data.setMovementBody(prefix, .{ .position = .{ .x = 1, .y = 0 }, .velocity = .{ .x = 1, .y = 0 } });
+    try data.setMovementBody(boundary, .{ .position = .{ .x = 2, .y = 0 }, .velocity = .{ .x = 1, .y = 0 } });
+    try data.setMovementBody(suffix, .{ .position = .{ .x = 3, .y = 0 } });
+    try std.testing.expectEqual(@as(usize, 2), data.movement_bodies.advancing);
+    try std.testing.expectEqual(@as(usize, 0), data.movementBodyDenseIndex(prefix).?);
+    try std.testing.expect(data.movementBodyDenseIndex(suffix).? >= data.movement_bodies.advancing);
+
+    data.collision_allow_records.clearAndFree(std.testing.allocator);
+    try data.collision_allow_records.ensureTotalCapacityPrecise(std.testing.allocator, 3);
+    try std.testing.expectEqual(@as(usize, 3), data.collision_allow_records.capacity - data.collision_allow_records.items.len);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    data.allocator = failing.allocator();
+    try std.testing.expect(try data.destroyEntity(prefix));
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expect(!data.isAlive(prefix));
+    try std.testing.expect(data.isAlive(boundary));
+    try std.testing.expect(data.isAlive(suffix));
+    try std.testing.expectEqual(@as(usize, 3), data.collision_allow_records.items.len);
+}
+
+test "a failed create with five allow slots leaves no live entity" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const prefix = try data.createEntity();
+    const boundary = try data.createEntity();
+    const suffix = try data.createEntity();
+    try data.setMovementBody(prefix, .{ .velocity = .{ .x = 1, .y = 0 } });
+    try data.setMovementBody(boundary, .{ .velocity = .{ .x = 1, .y = 0 } });
+    try data.setMovementBody(suffix, .{});
+    try std.testing.expectEqual(@as(usize, 2), data.movement_bodies.advancing);
+
+    data.collision_allow_records.clearAndFree(std.testing.allocator);
+    try data.collision_allow_records.ensureTotalCapacityPrecise(std.testing.allocator, 5);
+    try std.testing.expectEqual(@as(usize, 5), data.collision_allow_records.capacity - data.collision_allow_records.items.len);
+    try data.slots.ensureTotalCapacity(std.testing.allocator, data.slots.items.len + 1);
+    try data.movement_bodies.ensureCapacity(std.testing.allocator, data.movement_bodies.len() + 1);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    data.allocator = failing.allocator();
+    const created = try data.createEntity();
+    try data.setMovementBody(created, .{ .velocity = .{ .x = 4, .y = 0 } });
+    try std.testing.expect(data.movementBodyDenseIndex(created).? < data.movement_bodies.advancing);
+    try std.testing.expectError(error.OutOfMemory, data.setWorldLevel(created, 1));
+    data.destroyCreatedEntity(created);
+    try std.testing.expect(!data.isAlive(created));
+    try std.testing.expectEqual(@as(?usize, null), data.movementBodyDenseIndex(created));
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expect(data.isAlive(prefix));
+    try std.testing.expect(data.isAlive(boundary));
+    try std.testing.expect(data.isAlive(suffix));
 }
 
 test "destroying a non-tail movement row allocates nothing once two allow records are reserved" {
@@ -3165,6 +4840,31 @@ test "ai affect survives entity destruction and reuse with generational correctn
     try std.testing.expectEqual(@as(?AiAffect, null), data_test_support.aiAffect(&data, original));
 }
 
+test "swap-remove of the first of two movement-plus-ai rows leaves the survivor ai_row at 0" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const first = try data.createEntity();
+    const survivor = try data.createEntity();
+    try data.setMovementBody(first, .{ .position = .{ .x = 1, .y = 1 } });
+    try data.setAiAgent(first, .{});
+    try data.setMovementBody(survivor, .{ .position = .{ .x = 2, .y = 2 } });
+    try data.setAiAgent(survivor, .{});
+    const survivor_movement = data.movementBodyDenseIndex(survivor).?;
+    try std.testing.expectEqual(@as(u32, 1), data.movement_bodies.aiRowAt(survivor_movement));
+    try std.testing.expect(try data.destroyEntity(first));
+    try std.testing.expectEqual(@as(u32, 0), data.movement_bodies.aiRowAt(data.movementBodyDenseIndex(survivor).?));
+}
+
+test "setMovementBody then setCollisionBounds then setSimulationTier dormant leaves the bounds tier dormant" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const entity = try data.createEntity();
+    try data.setMovementBody(entity, .{ .position = .{ .x = 1, .y = 1 } });
+    try data.setCollisionBounds(entity, .{ .size = .{ .x = 4, .y = 4 } });
+    try data.setSimulationTier(entity, .dormant);
+    try std.testing.expectEqual(SimulationTier.dormant, data.collisionBoundsSliceConst().tier[0]);
+}
+
 fn testBody(base: f32) MovementBody {
     return .{
         .position = .{ .x = base, .y = base + 10 },
@@ -3173,6 +4873,31 @@ fn testBody(base: f32) MovementBody {
         .velocity = .{ .x = base + 40, .y = base + 50 },
         .speed = base + 60,
     };
+}
+
+test "think order notes the key when a metadata retarget fails" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const id = try data.createEntity();
+    try data.setMovementBody(id, .{ .position = .{ .x = 0, .y = 0 }, .previous_position = .{ .x = 0, .y = 0 } });
+    try data.setAiAgent(id, .{});
+    try data.setPrimitiveVisual(id, testVisual());
+    try data.setSimulationMetadata(id, .{ .tier = .cognition, .chunk = .{ .x = 0, .y = 0 }, .stagger_phase = 0 });
+    data.think_key_dirty.clearRetainingCapacity();
+    data.bumpThinkKeyEpoch();
+    const next = EntitySimulationMetadata{
+        .tier = .locomotion,
+        .chunk = .{ .x = 4, .y = 4 },
+        .stagger_phase = 0,
+    };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const saved = data.allocator;
+    data.allocator = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, data.setSimulationMetadata(id, next));
+    data.allocator = saved;
+    try data.setSimulationMetadata(id, next);
+    try std.testing.expectEqual(@as(usize, 1), data.think_key_dirty.items.len);
+    try std.testing.expect(data.think_key_dirty.items[0].eql(id));
 }
 
 fn testVisual() PrimitiveVisual {

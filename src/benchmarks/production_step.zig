@@ -23,7 +23,7 @@
 //! wall time minus the off-main time of the logged and bench-only batches that ran on
 //! workers (an upper bound: batches neither carries count as main), and `untimed` is the wall
 //! time no top-level stage timer holds, the log's and the sink's bench-only timers both.
-//! `tiers=` splits the rows by scope tier (cognition/locomotion/kinematic/dormant),
+//! `tiers=` splits the rows by scope tier (cognition/locomotion/kinematic/dormant/lowest),
 //! `thinking=` counts the rows the AI stage ran, `separation_per_thinking=` the AI separation
 //! candidate checks and neighbor samples per thinking row, and `top_main=` names the three
 //! top-level stages with the most main time. `--details` adds each top-level stage's
@@ -33,6 +33,13 @@
 //! ends, every batch that ran under its stage timer (`calls/step=`, `items/call=` mean and
 //! fewest-most, `ns/call=` mean, `ran=`, `threaded=`), and every tuner, by field path, whose
 //! probe windows, demotions, restores, or shift skips changed over the measured steps.
+//!
+//! The measured sample is whole stagger cycles: requested iterations round up to a multiple
+//! of `cognition_stagger_n` (0 stays 0) and warmup does not. `thinking_step=` is that
+//! window's per-step AI-row min-max, and `ai_step=` / `steering_step=` the per-step
+//! `pipeline_ai` / `pipeline_steering` wall min-max. On item `1024008001024` the stagger
+//! balance pass is that minimum not 0 and a non-zero `stagger_skips`. `stagger_skips` is
+//! the not-due run length.
 //!
 //! Every case runs the same pre-measure steps (the warmup plus the adaptive settle limit), so
 //! the serial and tuned cases measure the same simulated state. The tuned case then reports
@@ -44,7 +51,12 @@
 //! Pass shape: step and main time linear in population for `spread` and `crowd`; in level
 //! side and in level count at a fixed population, every row advances at its tier and the cost
 //! per advancing row stays flat; flat in inert rows; `stacked` separation checks and samples
-//! per thinking row flat in levels, since a query reads only its own level. Asserts check
+//! per thinking row flat in levels, since a query reads only its own level. On `spread`
+//! the five tier counts sum to `rows`. On
+//! `1024008001024` (spread, 1,024 agents, the base side and level count) `thinking_step`'s
+//! minimum stays non-zero and the mean `stagger_skips` is not 0. `stagger_skips` is the
+//! not-due run length. Movement items stay on the advancing count and index items stay
+//! on the AI count. Asserts check
 //! the committed population and that every step finishes; on `stacked`, separation checks
 //! per thinking row within `check_bound=`, the most rows of one level any query's scan box
 //! holds at the measured steps' index input (the pre-measure snapshot, each row widened by
@@ -80,11 +92,11 @@ const EntityId = @import("../game/data_system.zig").EntityId;
 const data_test_support = @import("../game/data_system/test_support.zig");
 const forEachTunerIn = @import("../game/simulation_pipeline_test_support.zig").forEachTunerIn;
 const pinTunersIn = @import("../game/simulation_pipeline_test_support.zig").pinTunersIn;
+const cognition_stagger_n = @import("../game/simulation_scope.zig").cognition_stagger_n;
 const keep_stagger_phase = @import("../game/simulation_scope.zig").keep_stagger_phase;
 const max_separation_candidate_checks = @import("../game/systems/ai.zig").max_separation_candidate_checks;
 const separation_radius = @import("../game/systems/ai.zig").separation_radius;
 const boxAxisCells = @import("../game/systems/spatial_index.zig").boxAxisCells;
-const cellScanRadius = @import("../game/systems/spatial_index.zig").cellScanRadius;
 const SpatialIndexView = @import("../game/systems/spatial_index.zig").SpatialIndexView;
 const fixtures = @import("fixtures.zig");
 const suite = @import("suite.zig");
@@ -119,6 +131,9 @@ fn baseWith(comptime overrides: anytype) usize {
     inline for (@typeInfo(@TypeOf(overrides)).@"struct".field_names) |name| @field(fields, name) = @field(overrides, name);
     return StepCode.of(fields);
 }
+
+// Spread, 1,024 agents, base side and level count.
+const stagger_balance_item: usize = baseWith(.{ .population = 1_024 });
 
 const item_counts = [_]usize{
     baseWith(.{ .population = 1_024 }),
@@ -167,7 +182,7 @@ fn stageBatches(stage: Timing) StageBatches {
         .pipeline_spatial_index => .{ .logged = &.{.spatial_index_build}, .bench = &.{ .spatial_index_bucket, .spatial_index_link } },
         .pipeline_perception => .{ .bench = &.{ .perception_gather, .perception } },
         .pipeline_ai_memory => .{ .bench = &.{ .ai_memory_gather, .ai_memory_order, .ai_memory_visible, .ai_memory_decay } },
-        .pipeline_ai_affect => .{ .bench = &.{.affect} },
+        .pipeline_ai_affect => .{ .bench = &.{ .affect_gather, .affect } },
         .pipeline_ai => .{ .bench = &.{ .ai_gather, .ai_separation, .ai_intent } },
         .pipeline_path_goals => .{ .bench = &.{ .path_goal_scan, .path_goal_project } },
         .pipeline_steering => .{ .bench = &.{ .steering_agents, .steering_select_resolve, .steering_select_claim, .steering_directions, .steering, .steering_intent_order_place, .steering_intent_order_sort } },
@@ -202,6 +217,7 @@ fn benchStageBatches(stage: BenchTiming) StageBatches {
         .pipeline_plane_traversal => .{ .bench = &.{.plane_entry} },
         .pipeline_tier_policy => .{ .bench = &.{.scope_tier_policy} },
         .pipeline_action_react => .{},
+        .pipeline_dig_world_edit => .{},
     };
 }
 
@@ -246,6 +262,7 @@ const census_metrics = [_]Metric{
     .scope_locomotion_entities,
     .scope_kinematic_entities,
     .scope_dormant_entities,
+    .scope_lowest_entities,
     .scope_ai_stage_entities,
     .scope_stagger_skips,
     .ai_entities,
@@ -551,11 +568,42 @@ const CellSpanRecord = struct {
     }
 };
 
+// Spread at 1,024 agents on the base world (`1024008001024`): thinking stays off zero
+// and `stagger_skips` (the not-due run length) is not 0.
+fn checkStaggerBalance(item_count: usize, summary: *const suite.ProductionStepSummary) !void {
+    if (item_count != stagger_balance_item or summary.measured_steps == 0) return;
+    const other_phase_runs = summary.metrics.get(.scope_stagger_skips);
+    if (summary.thinking_min != 0 and other_phase_runs != 0) return;
+    std.debug.print("production-step: stagger thinking_step={}-{} other_phase_runs={}\n", .{ summary.thinking_min, summary.thinking_max, other_phase_runs });
+    if (summary.thinking_min == 0) return error.StaggerThinkingEmpty;
+    return error.StaggerThinkingIsTheHalo;
+}
+
+// On `spread`, the five tier counts sum to the movement rows.
+fn checkSpreadTierSum(fields: StepFields, summary: *const suite.ProductionStepSummary) !void {
+    if (fields.shape != .spread or summary.measured_steps == 0) return;
+    const tiers = summary.metrics.get(.scope_cognition_entities) +
+        summary.metrics.get(.scope_locomotion_entities) +
+        summary.metrics.get(.scope_kinematic_entities) +
+        summary.metrics.get(.scope_dormant_entities) +
+        summary.metrics.get(.scope_lowest_entities);
+    if (tiers == @as(u64, summary.population)) return;
+    std.debug.print("production-step: tiers {}/{}/{}/{}/{} rows {}\n", .{
+        summary.metrics.get(.scope_cognition_entities),
+        summary.metrics.get(.scope_locomotion_entities),
+        summary.metrics.get(.scope_kinematic_entities),
+        summary.metrics.get(.scope_dormant_entities),
+        summary.metrics.get(.scope_lowest_entities),
+        summary.population,
+    });
+    return error.TierSumMissesRows;
+}
+
 // The `stacked` pass shape per config: separation checks per thinking row within the most
 // rows of one level any query's scan box holds, and that bound below the query's check
 // budget, so a query that also reads other levels fails it.
 fn checkStackedSeparation(allocator: std.mem.Allocator, summary: *suite.ProductionStepSummary, fields: StepFields, record: *const CellSpanRecord) !void {
-    const scan_radius: u32 = @intCast(cellScanRadius(separation_radius, record.cell_size));
+    const scan_radius: u32 = @intCast(math.ceilToI32(separation_radius / record.cell_size));
     const bound = try record.oneLevelBoxBound(allocator, fields.levels, scan_radius);
     summary.separation_check_bound = bound;
     summary.max_cell_drift = record.maxDrift();
@@ -647,6 +695,12 @@ const Census = struct {
     bench_batch_shapes: std.enums.EnumArray(BenchBatchStage, BatchShape) = .initFill(.{}),
     bench_stage_wall_ns: std.enums.EnumArray(BenchTiming, u128) = .initFill(0),
     metrics: std.enums.EnumArray(Metric, u128) = .initFill(0),
+    thinking_min: u64 = std.math.maxInt(u64),
+    thinking_max: u64 = 0,
+    ai_wall_min_ns: u64 = std.math.maxInt(u64),
+    ai_wall_max_ns: u64 = 0,
+    steering_wall_min_ns: u64 = std.math.maxInt(u64),
+    steering_wall_max_ns: u64 = 0,
 
     // One stage's step: whether it ran, and its off-main time when every call ran on workers.
     fn addBatch(calls: u64, threaded_calls: u64, total_duration_ns: u64, recorded: *usize, threaded: *usize, off_main: *u128) u64 {
@@ -684,6 +738,15 @@ const Census = struct {
             self.bench_batch_shapes.getPtr(stage).add(batch);
         }
         for (std.meta.tags(Metric)) |metric| self.metrics.getPtr(metric).* += log.metrics[@backingInt(metric)];
+        const thinking = log.metrics[@backingInt(Metric.scope_ai_stage_entities)];
+        self.thinking_min = @min(self.thinking_min, thinking);
+        self.thinking_max = @max(self.thinking_max, thinking);
+        const ai_wall_ns = log.timings[@backingInt(Timing.pipeline_ai)].total_ns;
+        self.ai_wall_min_ns = @min(self.ai_wall_min_ns, ai_wall_ns);
+        self.ai_wall_max_ns = @max(self.ai_wall_max_ns, ai_wall_ns);
+        const steering_wall_ns = log.timings[@backingInt(Timing.pipeline_steering)].total_ns;
+        self.steering_wall_min_ns = @min(self.steering_wall_min_ns, steering_wall_ns);
+        self.steering_wall_max_ns = @max(self.steering_wall_max_ns, steering_wall_ns);
         self.main_ns += step_ns -| off_main_ns;
         self.untimed_ns += step_ns -| timed_ns;
     }
@@ -707,7 +770,52 @@ const Census = struct {
             summary.bench_batch_recorded_steps.set(stage, self.bench_batch_recorded_steps.get(stage));
         }
         for (std.meta.tags(Metric)) |metric| summary.metrics.set(metric, @intCast(self.metrics.get(metric) / steps));
+        self.partitionTierMeans(&summary);
+        summary.thinking_min = self.thinking_min;
+        summary.thinking_max = self.thinking_max;
+        summary.ai_wall_min_ns = self.ai_wall_min_ns;
+        summary.ai_wall_max_ns = self.ai_wall_max_ns;
+        summary.steering_wall_min_ns = self.steering_wall_min_ns;
+        summary.steering_wall_max_ns = self.steering_wall_max_ns;
         return summary;
+    }
+
+    // The five tier means partition `rows` when every measured step's tiers do.
+    fn partitionTierMeans(self: *const Census, summary: *suite.ProductionStepSummary) void {
+        if (self.steps == 0) return;
+        const steps: u128 = self.steps;
+        const tier_metrics = [_]Metric{
+            .scope_cognition_entities,
+            .scope_locomotion_entities,
+            .scope_kinematic_entities,
+            .scope_dormant_entities,
+            .scope_lowest_entities,
+        };
+        var total: u128 = 0;
+        for (tier_metrics) |metric| total += self.metrics.get(metric);
+        const rows: u128 = summary.population;
+        if (total != rows * steps) return;
+        var floors: [tier_metrics.len]u64 = undefined;
+        var remainders: [tier_metrics.len]u128 = undefined;
+        var sum: u64 = 0;
+        for (tier_metrics, 0..) |metric, index| {
+            const value = self.metrics.get(metric);
+            floors[index] = @intCast(value / steps);
+            remainders[index] = value % steps;
+            sum += floors[index];
+        }
+        var leftover: u64 = @intCast(rows - @as(u128, sum));
+        while (leftover > 0) {
+            var best: usize = 0;
+            for (remainders[1..], 1..) |remainder, index| {
+                if (remainder > remainders[best]) best = index;
+            }
+            if (remainders[best] == 0) return;
+            floors[best] += 1;
+            remainders[best] = 0;
+            leftover -= 1;
+        }
+        for (tier_metrics, floors) |metric, value| summary.metrics.set(metric, value);
     }
 
     // Every batch that ran, under its top-level stage: calls per measured step, items per
@@ -823,6 +931,15 @@ const TunerCensus = struct {
     };
 };
 
+// Requested iterations rounded up to a whole stagger cycle. Zero stays zero; warmup is not rounded.
+fn measuredStepCount(requested: usize) usize {
+    if (requested == 0) return 0;
+    const cycle: usize = cognition_stagger_n;
+    const remainder = requested % cycle;
+    if (remainder == 0) return requested;
+    return requested + (cycle - remainder);
+}
+
 fn runCase(allocator: std.mem.Allocator, io: std.Io, options: suite.Options, case: suite.BenchmarkCase, item_count: usize) !suite.RunStats {
     if (suite.skipIfWorkersUnavailable(case)) |skip| return skip;
     const fields = try StepCode.decode(item_count);
@@ -901,11 +1018,12 @@ fn runCase(allocator: std.mem.Allocator, io: std.Io, options: suite.Options, cas
     else
         null;
     defer if (span_record) |*record| record.deinit(allocator);
-    for (0..options.iterations) |iteration| {
+    const measured_steps = measuredStepCount(options.iterations);
+    for (0..measured_steps) |iteration| {
         const step_ns = try step.run();
         accumulator.record(step_ns, .{});
         census.add(&step.perf_log, &step.step_batches, step_ns);
-        if (span_record) |*record| if (iteration + 1 < options.iterations) record.widen(&state.data);
+        if (span_record) |*record| if (iteration + 1 < measured_steps) record.widen(&state.data);
     }
     if (options.details) {
         std.debug.print("  census production-step {} {s}:\n", .{ item_count, case.name });
@@ -921,6 +1039,8 @@ fn runCase(allocator: std.mem.Allocator, io: std.Io, options: suite.Options, cas
         try record.expectRowsUnchanged(&state.data);
         try checkStackedSeparation(allocator, &stats.production_step.?, fields, record);
     }
+    try checkStaggerBalance(item_count, &stats.production_step.?);
+    try checkSpreadTierSum(fields, &stats.production_step.?);
     if (case.adaptive) stats.tuner_settle = settle.measured();
     if (threads.workerThreadCount() > 0) try checkPinnedDispatch(&step, &stats.details);
     return stats;
@@ -1022,12 +1142,21 @@ fn writeStepWorkload(writer: *std.Io.Writer, stats: suite.RunStats, view: suite.
     const summary = &summary_value;
     try suite.writeShare(writer, "main", summary.main_ns, stats.mean_ns);
     try suite.writeShare(writer, "untimed", summary.untimed_ns, stats.mean_ns);
-    try writer.print(" tiers={}/{}/{}/{} thinking={}", .{
+    try writer.print(" tiers={}/{}/{}/{}/{} thinking={}", .{
         summary.metrics.get(.scope_cognition_entities),
         summary.metrics.get(.scope_locomotion_entities),
         summary.metrics.get(.scope_kinematic_entities),
         summary.metrics.get(.scope_dormant_entities),
+        summary.metrics.get(.scope_lowest_entities),
         summary.metrics.get(.scope_ai_stage_entities),
+    });
+    try writer.print(" thinking_step={}-{} ai_step={f}-{f} steering_step={f}-{f}", .{
+        summary.thinking_min,
+        summary.thinking_max,
+        suite.formatDuration(summary.ai_wall_min_ns),
+        suite.formatDuration(summary.ai_wall_max_ns),
+        suite.formatDuration(summary.steering_wall_min_ns),
+        suite.formatDuration(summary.steering_wall_max_ns),
     });
     const thinking: f64 = @floatFromInt(@max(summary.metrics.get(.scope_ai_stage_entities), 1));
     try writer.print(" separation_per_thinking={d:.2}/{d:.2}", .{

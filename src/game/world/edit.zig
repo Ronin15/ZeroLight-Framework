@@ -233,9 +233,6 @@ const DenseEditWriteJob = struct {
     layer_bands: []const u32,
     levels: []LevelTerrain,
     catalog_flags: []const TileFlags,
-    sparse_cells: []const u32,
-    sparse_flags: []const TileFlags,
-    sparse_next: []const u32,
     range_count: usize,
 };
 
@@ -272,7 +269,8 @@ pub fn beginDenseCellWriteReserve(self: *WorldSystem) void {
 /// A uniform chunk the write would split gets its tile block (and a composed chunk
 /// the write would split its bits slot) now, once per chunk, so N reserves in one
 /// scope (`beginDenseCellWriteReserve`) cover N writes however they share chunks.
-/// Reads are unchanged. O(bands + sparse tiles in the chunk), plus a one-time
+/// A resident in-window chunk reserves one GPU list slot per distinct chunk, not
+/// per cell. Reads are unchanged. O(bands + sparse tiles in the chunk), plus a one-time
 /// O(edge²) block and pool growth.
 pub fn reserveDenseCellWrite(self: *WorldSystem, layer_index: usize, x: u16, y: u16, tile_id: TileId) WorldEditError!void {
     if (layer_index >= self.dense_layers.len) return error.InvalidWorldLayer;
@@ -282,6 +280,8 @@ pub fn reserveDenseCellWrite(self: *WorldSystem, layer_index: usize, x: u16, y: 
     const local = geom.localOf(x, y);
     const store = &self.dense_layers.items(.store)[layer_index];
     if (store.tile(geom, x, y) == tile_id) return;
+    const gpu_slot = self.dense_layers.items(.gpu_slot)[layer_index];
+    try self.gpu_tiles.reserveChangedChunk(self.allocator, gpu_slot, chunk % geom.chunks_x, chunk / geom.chunks_x);
     const level = self.denseLayerLevel(layer_index);
     const blocked = &self.level_terrain.items[level].blocked;
     const needs_block = store.writeNeedsBlock(chunk, tile_id);
@@ -305,9 +305,9 @@ pub fn reserveDenseCellWrite(self: *WorldSystem, layer_index: usize, x: u16, y: 
 /// truth, which marks its block changed) and the level's composed blocked bit,
 /// flags the layer for the next GPU sync when it is resident, and returns the
 /// compact change event. Tile-id validity is the caller's concern, so an empty
-/// (`invalid_tile_id`) write is allowed here. Every growth (tile block, bits
-/// slot) is ensured before the first mutation, so an OOM leaves the world
-/// unchanged and retryable; the GPU side allocates nothing.
+/// (`invalid_tile_id`) write is allowed here. Every growth (changed-chunk slot,
+/// tile block, bits slot) is ensured before the first mutation, so an OOM leaves
+/// the world unchanged and retryable.
 fn writeDenseTileCell(self: *WorldSystem, layer_index: usize, x: u16, y: u16, tile_id: TileId) WorldEditError!?WorldTileChangedEvent {
     if (layer_index >= self.dense_layers.len) return error.InvalidWorldLayer;
     if (x >= self.width or y >= self.height) return error.InvalidWorldCell;
@@ -320,6 +320,10 @@ fn writeDenseTileCell(self: *WorldSystem, layer_index: usize, x: u16, y: u16, ti
     const level = self.denseLayerLevel(layer_index);
     const blocked = &self.level_terrain.items[level].blocked;
     const new_composed = composedBlockedWith(self, level, x, y, layer_index, tile_id);
+    const gpu_slot = self.dense_layers.items(.gpu_slot)[layer_index];
+    if (self.gpu_tiles.changedChunkIsNew(gpu_slot, chunk % geom.chunks_x, chunk / geom.chunks_x)) {
+        try self.gpu_tiles.reserveChangedChunks(self.allocator, 1);
+    }
     if (store.writeNeedsBlock(chunk, tile_id)) try ensureDenseBlocks(self, store, geom.blockCells(), 1);
     if (blocked.setNeedsSlot(chunk, local, new_composed)) try ensureBlockedSlots(self, blocked, 1);
 
@@ -327,7 +331,7 @@ fn writeDenseTileCell(self: *WorldSystem, layer_index: usize, x: u16, y: u16, ti
     blocked.set(geom, chunk, local, new_composed);
     // A layer outside the render window flags nothing: it uploads whole when it
     // enters.
-    world_render.markRenderChanged(self, self.dense_layers.items(.gpu_slot), self.dense_layers.items(.render_changed), layer_index);
+    world_render.markRenderChanged(self, self.dense_layers.items(.gpu_slot), self.dense_layers.items(.render_changed), layer_index, chunk);
     return .{
         .level = level,
         .x = x,
@@ -437,6 +441,23 @@ pub fn applyDenseCellWrites(
         .invalid_tile => return error.InvalidWorldTile,
     };
 
+    // One list slot per resident written layer not already recorded. Before any
+    // mutation, so an OOM leaves the world unchanged; a group that then changes
+    // no cell keeps the spare slot.
+    const gpu_slots = rows.items(.gpu_slot);
+    var render_marks: usize = 0;
+    for (groups, 0..) |group, group_index| {
+        const written = groupBandBits(masks, mask_words, group_index, false);
+        var cursor: u32 = 0;
+        while (written.next(cursor)) |band| : (cursor = band + 1) {
+            const layer = levels[group.level].bands.items[band];
+            const chunk_y = group.chunk / geom.chunks_x;
+            const chunk_x = group.chunk - chunk_y * geom.chunks_x;
+            render_marks += @intFromBool(self.gpu_tiles.changedChunkIsNew(gpu_slots[layer], chunk_x, chunk_y));
+        }
+    }
+    try self.gpu_tiles.reserveChangedChunks(self.allocator, render_marks);
+
     // Groups are in level order, so each level's pools reserve once: one block per
     // (band, chunk) a write splits and one slot per chunk not already mixed. The
     // counts are zeroed, summed, and read through the claimed bits alone.
@@ -511,9 +532,6 @@ pub fn applyDenseCellWrites(
         .layer_bands = rows.items(.band),
         .levels = levels,
         .catalog_flags = self.catalog_flags.items,
-        .sparse_cells = self.sparse_tiles.items(.cell_index),
-        .sparse_flags = self.sparse_tiles.items(.flags),
-        .sparse_next = self.sparse_tiles.items(.chunk_next),
         .range_count = 1,
     };
     const write_batch = runStage(if (stage_threads) |stage| stage.write() else null, groups.len, 1, &write_job, &write_job.range_count, denseEditWriteJob);
@@ -522,7 +540,6 @@ pub fn applyDenseCellWrites(
     // Ordered merge: compact the event windows in group order (each window starts
     // at or after the merged length), flag the resident written layers of each
     // group that changed a cell, then return chunks left uniform to the pools.
-    const gpu_slots = rows.items(.gpu_slot);
     const render_changed = rows.items(.render_changed);
     var merged: usize = 0;
     for (groups, 0..) |group, group_index| {
@@ -532,7 +549,7 @@ pub fn applyDenseCellWrites(
         if (group.change_count == 0) continue;
         const written = groupBandBits(masks, mask_words, group_index, false);
         var cursor: u32 = 0;
-        while (written.next(cursor)) |band| : (cursor = band + 1) world_render.markRenderChanged(self, gpu_slots, render_changed, levels[group.level].bands.items[band]);
+        while (written.next(cursor)) |band| : (cursor = band + 1) world_render.markRenderChanged(self, gpu_slots, render_changed, levels[group.level].bands.items[band], group.chunk);
     }
     events.items.len += merged;
     for (groups, 0..) |group, group_index| {
@@ -703,24 +720,58 @@ fn composedBlockedWith(self: *const WorldSystem, level: u16, x: u16, y: u16, lay
 }
 
 fn sparseBlocksCell(self: *const WorldSystem, level: u16, chunk: u32, cell: u32) bool {
-    const sparse = self.sparse_tiles.slice();
+    const run = self.level_terrain.items[level].sparse_runs[chunk];
+    if (run.rows.len == 0) return false;
+    const sparse = run.rows.slice();
     const sparse_cells = sparse.items(.cell_index);
     const sparse_flags = sparse.items(.flags);
-    const sparse_next = sparse.items(.chunk_next);
-    var row = sparseChunkHead(self, level, chunk);
-    while (row != no_sparse_tile) : (row = sparse_next[row]) {
-        if (sparse_cells[row] == cell and sparse_flags[row].blocks_movement) return true;
+    for (sparse_cells, sparse_flags) |row_cell, row_flags| {
+        if (row_cell == cell and row_flags.blocks_movement) return true;
     }
     return false;
 }
 
-// The newest sparse tile row in `chunk_index` (level-local) on `level_index`; its
-// list continues through the rows' `chunk_next`. `no_sparse_tile` for an empty,
-// invalid, or out-of-range chunk.
-fn sparseChunkHead(self: *const WorldSystem, level_index: u16, chunk_index: u32) u32 {
-    if (@as(usize, level_index) >= self.level_terrain.items.len) return no_sparse_tile;
-    const heads = self.level_terrain.items[level_index].sparse_heads;
-    return if (chunk_index < heads.len) heads[chunk_index] else no_sparse_tile;
+// This chunk's capacity doubled, or null when the double does not fit in `usize`.
+// Exact: `MultiArrayList.growCapacity` adds a cache-line floor, so a one-row chunk
+// would keep more slots than the double.
+fn doubledSparseCapacity(capacity: usize) ?usize {
+    if (capacity == 0) return 1;
+    if (capacity > std.math.maxInt(usize) / 2) return null;
+    return capacity * 2;
+}
+
+fn reserveSparseBlockedSlot(self: *WorldSystem, blocked: *ChunkBitsStore, chunk: u32, local: u8, blocks: bool) error{OutOfMemory}!void {
+    if (blocks and blocked.setNeedsSlot(chunk, local, true)) try ensureBlockedSlots(self, blocked, 1);
+}
+
+// Writes the new row into the run's spare slot. The slot and, when the tile
+// blocks, the composed-bits slot are already reserved. An in-window tile queues
+// its chunk for the window patch; that queue slot is already reserved.
+fn commitSparseRow(
+    self: *WorldSystem,
+    level: u16,
+    chunk: u32,
+    cell: u32,
+    tile_id: TileId,
+    world_z: i32,
+    flags: TileFlags,
+    x: u16,
+    y: u16,
+    geom: ChunkGeometry,
+    local_cell: u8,
+) void {
+    const run = &self.level_terrain.items[level].sparse_runs[chunk];
+    std.debug.assert(run.rows.len < run.rows.capacity);
+    run.rows.appendAssumeCapacity(.{
+        .level_index = level,
+        .cell_index = cell,
+        .tile_id = tile_id,
+        .depth_value = world_z,
+        .flags = flags,
+    });
+    self.sparse_live += 1;
+    if (flags.blocks_movement) self.level_terrain.items[level].blocked.set(geom, chunk, local_cell, true);
+    if (world_render.sparseTileInWindow(self, level, x, y)) world_render.queueSparseWindowChunk(self, level, chunk);
 }
 
 pub fn addSparseTile(
@@ -745,33 +796,34 @@ pub fn addSparseTile(
     const geom = self.chunkGeometry();
     const chunk = geom.chunkOf(x, y);
     const local_cell = geom.localOf(x, y);
-    const terrain = &self.level_terrain.items[level_index];
-    const blocked = &terrain.blocked;
-    // Row indices stay below the u32 list sentinel: exhausting them needs 2^32 - 1 live
-    // sparse rows, so it fails as the allocator does.
-    if (self.sparse_tiles.len >= no_sparse_tile) return error.OutOfMemory;
-    try self.sparse_tiles.ensureUnusedCapacity(self.allocator, 1);
-    if (flags.blocks_movement and blocked.setNeedsSlot(chunk, local_cell, true)) {
-        try ensureBlockedSlots(self, blocked, 1);
-    }
+    const blocked = &self.level_terrain.items[level_index].blocked;
+    // The population stays below the u32 cap. At the cap the add fails before any
+    // reserve, the same as exhausting it.
+    if (self.sparse_live == no_sparse_tile) return error.OutOfMemory;
 
-    // Below `no_sparse_tile`: checked before the reserve.
-    const new_index: u32 = @intCast(self.sparse_tiles.len);
-    const head = terrain.sparse_heads[chunk];
-    self.sparse_tiles.appendAssumeCapacity(.{
-        .level_index = level_index,
-        .cell_index = cell,
-        .tile_id = tile_id,
-        .depth_value = world_z,
-        .flags = flags,
-        .chunk_next = head,
-        .chunk_prev = no_sparse_tile,
-    });
-    if (head != no_sparse_tile) self.sparse_tiles.items(.chunk_prev)[head] = new_index;
-    terrain.sparse_heads[chunk] = new_index;
-    if (flags.blocks_movement) blocked.set(geom, chunk, local_cell, true);
-    // Only a tile the current window draws rebuilds its sparse list.
-    if (world_render.sparseTileInWindow(self, level_index, x, y)) self.sparse_window.dirty = true;
+    const run = &self.level_terrain.items[level_index].sparse_runs[chunk];
+    const in_window = world_render.sparseTileInWindow(self, level_index, x, y);
+    // A failed later reserve must not leave an empty chunk holding the new buffer.
+    // A chunk that already had rows keeps the grown capacity.
+    var release_empty_run = false;
+    if (run.rows.len == run.rows.capacity) {
+        const new_capacity = doubledSparseCapacity(run.rows.capacity) orelse return error.OutOfMemory;
+        const was_empty = run.rows.len == 0;
+        try run.rows.setCapacity(self.allocator, new_capacity);
+        release_empty_run = was_empty;
+    }
+    errdefer if (release_empty_run) run.rows.clearAndFree(self.allocator);
+    const was_window_reserved = run.window_reserved;
+    if (in_window) try world_render.reserveSparseWindowChunk(self, level_index, chunk);
+    // Only a slot this call flipped. One already reserved or queued stays.
+    const took_window_slot = run.window_reserved and !was_window_reserved;
+    errdefer if (took_window_slot) {
+        std.debug.assert(self.sparse_window.pending_edits > 0);
+        run.window_reserved = false;
+        self.sparse_window.pending_edits -= 1;
+    };
+    try reserveSparseBlockedSlot(self, blocked, chunk, local_cell, flags.blocks_movement);
+    commitSparseRow(self, level_index, chunk, cell, tile_id, world_z, flags, x, y, geom, local_cell);
     if (!flags.blocks_movement) return null;
     return .{
         .level = level_index,
@@ -802,14 +854,30 @@ pub fn reserveClearCellBlocking(self: *WorldSystem, level_index: u16, x: u16, y:
     const floor_layer = self.denseFloorLayerForLevel(level_index);
     const terrain = &self.level_terrain.items[level_index];
     var block_count: usize = 0;
+    var render_marks: usize = 0;
+    const gpu_slots = self.dense_layers.items(.gpu_slot);
+    const chunk_x = chunk % geom.chunks_x;
+    const chunk_y = chunk / geom.chunks_x;
     for (terrain.bandLayers()) |layer| {
         if (!self.flagsFor(stores[layer].tile(geom, x, y)).blocks_movement) continue;
         block_count += @intFromBool(stores[layer].writeNeedsBlock(chunk, clearedBandTile(layer, floor_layer, floor_tile)));
+        render_marks += @intFromBool(self.gpu_tiles.changedChunkIsNew(gpu_slots[layer], chunk_x, chunk_y));
     }
     const needs_slot = terrain.blocked.setNeedsSlot(chunk, geom.localOf(x, y), false);
+    const sparse_run = &terrain.sparse_runs[chunk];
+    const was_window_reserved = sparse_run.window_reserved;
+    try reserveInWindowSparseRemoval(self, level_index, chunk, self.cellIndex(x, y));
+    // Only a slot this call flipped. One already reserved or queued stays.
+    const took_window_slot = sparse_run.window_reserved and !was_window_reserved;
+    errdefer if (took_window_slot) {
+        std.debug.assert(self.sparse_window.pending_edits > 0);
+        sparse_run.window_reserved = false;
+        self.sparse_window.pending_edits -= 1;
+    };
 
     // Fallible growth first; each materialized chunk is recorded for the scope.
     try self.dense_reserved_chunks.ensureUnusedCapacity(self.allocator, block_count + @intFromBool(needs_slot));
+    try self.gpu_tiles.reserveChangedChunks(self.allocator, render_marks);
     for (terrain.bandLayers()) |layer| {
         if (!self.flagsFor(stores[layer].tile(geom, x, y)).blocks_movement) continue;
         if (!stores[layer].writeNeedsBlock(chunk, clearedBandTile(layer, floor_layer, floor_tile))) continue;
@@ -844,30 +912,30 @@ pub fn clearCellBlocking(self: *WorldSystem, level_index: u16, x: u16, y: u16, f
     for (self.level_terrain.items[level_index].bandLayers()) |layer| {
         if (!self.flagsFor(stores[layer].tile(geom, x, y)).blocks_movement) continue;
         stores[layer].write(geom, chunk, geom.localOf(x, y), clearedBandTile(layer, floor_layer, floor_tile));
-        world_render.markRenderChanged(self, gpu_slots, render_changed, layer);
+        world_render.markRenderChanged(self, gpu_slots, render_changed, layer, chunk);
         changed = true;
     }
 
-    // A removal moves the last row into the removed row's index; the walk's next
-    // row follows it when it was that last row.
+    // A removal copies the run's last live row onto this offset, so the walk
+    // reads that offset again and does not skip the row just swapped in.
+    // The slice ends before the free: at len 0 the run releases its buffer.
     const cell = self.cellIndex(x, y);
-    // Removal swap-removes in place, so the columns stay put; only the length shrinks.
-    const sparse = self.sparse_tiles.slice();
-    const sparse_next = sparse.items(.chunk_next);
-    const sparse_cells = sparse.items(.cell_index);
-    const sparse_flags = sparse.items(.flags);
-    var row = self.level_terrain.items[level_index].sparse_heads[chunk];
-    while (row != no_sparse_tile) {
-        var next = sparse_next[row];
-        if (sparse_cells[row] != cell or !sparse_flags[row].blocks_movement) {
-            row = next;
-            continue;
+    const run = &self.level_terrain.items[level_index].sparse_runs[chunk];
+    if (run.rows.len != 0) {
+        const sparse = run.rows.slice();
+        const sparse_cells = sparse.items(.cell_index);
+        const sparse_flags = sparse.items(.flags);
+        var offset: usize = 0;
+        while (offset < run.rows.len) {
+            if (sparse_cells[offset] != cell or !sparse_flags[offset].blocks_movement) {
+                offset += 1;
+                continue;
+            }
+            removeSparseTile(self, level_index, chunk, offset);
+            changed = true;
         }
-        if (next == self.sparse_tiles.len - 1) next = row;
-        removeSparseTile(self, row);
-        changed = true;
-        row = next;
     }
+    if (run.rows.len == 0) run.rows.clearAndFree(self.allocator);
     if (!changed) return null;
 
     const composed = cellComposedBlocked(self, level_index, x, y);
@@ -889,34 +957,37 @@ fn clearedBandTile(layer: u32, floor_layer: ?usize, floor_tile: TileId) TileId {
     return if (floor == layer) floor_tile else invalid_tile_id;
 }
 
-// Removes sparse row `index` from its chunk list and the rows by swap-remove: the
-// last row moves into `index` and its neighbours (or its chunk head) are
-// repointed. The window list rebuilds at the next window update when it may hold
-// the removed or the moved row. The caller recomposes the cell's blocked bit. O(1),
-// allocation-free.
-fn removeSparseTile(self: *WorldSystem, index: u32) void {
-    const geom = self.chunkGeometry();
-    const rows = self.sparse_tiles.slice();
-    const levels = rows.items(.level_index);
+// One queue slot when this cell's clear will drop an in-window blocking sparse
+// tile and the chunk is not already queued. Allocation-free when nothing in the
+// window changes.
+fn reserveInWindowSparseRemoval(self: *WorldSystem, level: u16, chunk: u32, cell: u32) error{OutOfMemory}!void {
+    const run = &self.level_terrain.items[level].sparse_runs[chunk];
+    if (run.window_queued or run.window_reserved or run.rows.len == 0) return;
+    const rows = run.rows.slice();
     const cells = rows.items(.cell_index);
-    const next = rows.items(.chunk_next);
-    const prev = rows.items(.chunk_prev);
-    const last: u32 = @intCast(self.sparse_tiles.len - 1);
-
-    const coord = cellCoordOf(self, cells[index]);
-    const heads = self.level_terrain.items[levels[index]].sparse_heads;
-    if (prev[index] != no_sparse_tile) next[prev[index]] = next[index] else heads[geom.chunkOf(coord.x, coord.y)] = next[index];
-    if (next[index] != no_sparse_tile) prev[next[index]] = prev[index];
-    if (world_render.sparseTileInWindow(self, levels[index], coord.x, coord.y)) self.sparse_window.dirty = true;
-
-    if (index != last) {
-        const moved = cellCoordOf(self, cells[last]);
-        const moved_heads = self.level_terrain.items[levels[last]].sparse_heads;
-        if (prev[last] != no_sparse_tile) next[prev[last]] = index else moved_heads[geom.chunkOf(moved.x, moved.y)] = index;
-        if (next[last] != no_sparse_tile) prev[next[last]] = index;
-        if (world_render.sparseTileInWindow(self, levels[last], moved.x, moved.y)) self.sparse_window.dirty = true;
+    const flags = rows.items(.flags);
+    for (cells, flags) |row_cell, row_flags| {
+        if (row_cell != cell or !row_flags.blocks_movement) continue;
+        const coord = cellCoordOf(self, row_cell);
+        if (!world_render.sparseTileInWindow(self, level, coord.x, coord.y)) continue;
+        try world_render.reserveSparseWindowChunk(self, level, chunk);
+        return;
     }
-    self.sparse_tiles.swapRemove(index);
+}
+
+// Drops the live row at `offset`. The last live row moves onto it. Capacity
+// stays; the caller frees the run at len 0. An in-window tile queues the chunk;
+// a swapped survivor does not. The queue slot is reserved by
+// `reserveClearCellBlocking`. O(1), allocation-free.
+fn removeSparseTile(self: *WorldSystem, level: u16, chunk: u32, offset: usize) void {
+    const run = &self.level_terrain.items[level].sparse_runs[chunk];
+    std.debug.assert(offset < run.rows.len);
+    std.debug.assert(self.sparse_live > 0);
+    const rows = run.rows.slice();
+    const removed_coord = cellCoordOf(self, rows.items(.cell_index)[offset]);
+    if (world_render.sparseTileInWindow(self, level, removed_coord.x, removed_coord.y)) world_render.queueSparseWindowChunk(self, level, chunk);
+    run.rows.swapRemove(offset);
+    self.sparse_live -= 1;
 }
 
 // The cell's composed movement-blocked bit from its bands and sparse tiles as
@@ -1116,13 +1187,16 @@ fn composedBlockedCell(job: *const DenseEditWriteJob, bands: []const u32, chunk:
 // The chunk-local cells of `level`'s `chunk` that hold a movement-blocking sparse
 // tile, built once per group so each changed cell tests one bit. O(sparse tiles in
 // the chunk).
-// SIMD verdict: scalar. A linked-list walk with one bit set per blocking tile.
+// SIMD verdict: scalar. A bit scatter with a skip of non-blocking rows, not uniform float math.
 fn sparseBlockedBits(job: *const DenseEditWriteJob, geom: ChunkGeometry, level: u16, chunk: u32) ChunkBits {
     var bits: ChunkBits = @splat(0);
-    var row = job.levels[level].sparse_heads[chunk];
-    while (row != no_sparse_tile) : (row = job.sparse_next[row]) {
-        if (!job.sparse_flags[row].blocks_movement) continue;
-        const cell = job.sparse_cells[row];
+    const run = job.levels[level].sparse_runs[chunk];
+    if (run.rows.len == 0) return bits;
+    const rows = run.rows.slice();
+    const sparse_flags = rows.items(.flags);
+    const sparse_cells = rows.items(.cell_index);
+    for (sparse_flags, sparse_cells) |row_flags, cell| {
+        if (!row_flags.blocks_movement) continue;
         // A cell index is below width * height, so both coordinates fit u16.
         const x: u16 = @intCast(cell % job.width);
         const y: u16 = @intCast(cell / job.width);
@@ -1159,12 +1233,14 @@ const chunkBlockedCount = @import("test_support.zig").chunkBlockedCount;
 test "reserveDenseCellWrite covers N writes across uniform chunks on a resident layer (FailingAllocator)" {
     var meta = try testWorldMeta();
     defer meta.deinit();
-    // 8x8 tiles, 4x4 chunks: three writes land in three different uniform chunks and
-    // split three composed chunks; two more share the first chunk.
+    // 28x4 tiles, 4-tile chunks: seven chunks in a row, all resident. Fifteen cells
+    // of the first chunk (one left, so it stays mixed) plus one cell in each of the
+    // next five: six distinct chunks. The changed-chunk list's first growth is 5,
+    // so three chunks still fit without a stacked reserve and the sixth does not.
     var world = WorldSystem{
         .allocator = std.testing.allocator,
-        .width = 8,
-        .height = 8,
+        .width = 28,
+        .height = 4,
         .tile_size = meta.tileSize(),
         .chunk_size_tiles = 4,
     };
@@ -1180,7 +1256,18 @@ test "reserveDenseCellWrite covers N writes across uniform chunks on a resident 
     _ = try testSyncGpuTiles(&world, level);
     try testApplySync(&world, &gpu);
 
-    const writes = [_][2]u16{ .{ 0, 0 }, .{ 5, 1 }, .{ 2, 6 }, .{ 1, 0 }, .{ 3, 3 } };
+    var writes: [20][2]u16 = undefined;
+    var write_count: usize = 0;
+    for (0..4) |y| for (0..4) |x| {
+        if (x == 3 and y == 3) continue;
+        writes[write_count] = .{ @intCast(x), @intCast(y) };
+        write_count += 1;
+    };
+    for (1..6) |chunk_x| {
+        writes[write_count] = .{ @intCast(chunk_x * 4), 0 };
+        write_count += 1;
+    }
+    std.debug.assert(write_count == writes.len);
     world.beginDenseCellWriteReserve();
     for (writes) |cell| try world.reserveDenseCellWrite(layer, cell[0], cell[1], water);
     // Reads are unchanged by the reserve.
@@ -1188,9 +1275,12 @@ test "reserveDenseCellWrite covers N writes across uniform chunks on a resident 
         try std.testing.expectEqual(grass, world.denseTile(layer, cell[0], cell[1]));
         try std.testing.expect(!world.levelBlocksMovement(level, cell[0], cell[1]));
     }
-    // One block and one slot per distinct chunk, not per write.
-    try std.testing.expectEqual(@as(usize, 3), liveBlockCount(world.dense_layers.items(.store)[layer]));
-    try std.testing.expectEqual(@as(usize, 3), liveSlotCount(world.level_terrain.items[level].blocked));
+    // One block, one slot, and one GPU list slot per distinct chunk, not per cell.
+    // The list length has not moved; the slots are only reserved.
+    try std.testing.expectEqual(@as(usize, 6), liveBlockCount(world.dense_layers.items(.store)[layer]));
+    try std.testing.expectEqual(@as(usize, 6), liveSlotCount(world.level_terrain.items[level].blocked));
+    try std.testing.expectEqual(@as(usize, 0), world.gpu_tiles.changed_chunks.items.len);
+    try std.testing.expectEqual(@as(usize, 6), world.gpu_tiles.changed_held);
     {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
         world.allocator = failing.allocator();
@@ -1206,13 +1296,13 @@ test "reserveDenseCellWrite covers N writes across uniform chunks on a resident 
     // A reserve whose write never comes leaves only an early block, which the next
     // scope returns to uniform.
     world.beginDenseCellWriteReserve();
-    try world.reserveDenseCellWrite(layer, 6, 6, water);
-    try std.testing.expectEqual(@as(?TileId, null), world.dense_layers.items(.store)[layer].uniformTile(3));
-    try std.testing.expectEqual(ChunkForm.mixed, world.levelChunkBlockedForm(level, 3));
+    try world.reserveDenseCellWrite(layer, 24, 0, water);
+    try std.testing.expectEqual(@as(?TileId, null), world.dense_layers.items(.store)[layer].uniformTile(6));
+    try std.testing.expectEqual(ChunkForm.mixed, world.levelChunkBlockedForm(level, 6));
     world.beginDenseCellWriteReserve();
-    try std.testing.expectEqual(@as(?TileId, grass), world.dense_layers.items(.store)[layer].uniformTile(3));
-    try std.testing.expectEqual(ChunkForm.open, world.levelChunkBlockedForm(level, 3));
-    try std.testing.expectEqual(@as(usize, 3), liveBlockCount(world.dense_layers.items(.store)[layer]));
+    try std.testing.expectEqual(@as(?TileId, grass), world.dense_layers.items(.store)[layer].uniformTile(6));
+    try std.testing.expectEqual(ChunkForm.open, world.levelChunkBlockedForm(level, 6));
+    try std.testing.expectEqual(@as(usize, 6), liveBlockCount(world.dense_layers.items(.store)[layer]));
 
     // Reserving a write that changes nothing reserves nothing.
     try world.reserveDenseCellWrite(layer, 0, 0, water);
@@ -1244,9 +1334,23 @@ test "writeDenseTileCell reserves its growth before mutating CPU tiles (FailingA
     try std.testing.expectEqual(@as(?TileId, grass), world.dense_layers.items(.store)[layer].uniformTile(0));
     try std.testing.expectEqual(ChunkForm.open, world.levelChunkBlockedForm(level, 0));
 
-    // The block pool fails first; then, warmed, the composed-bits slot. Each OOM
-    // leaves the chunk's tiles and form, the composed bits, and the layer's render
-    // flag exactly as they were.
+    // The changed-chunk list is empty, so its reserve fails before any tile write.
+    {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        world.allocator = failing.allocator();
+        defer world.allocator = std.testing.allocator;
+        try std.testing.expectError(error.OutOfMemory, world.setDenseTile(layer, 1, 1, water));
+        try std.testing.expectEqual(old_tile, world.denseTile(layer, 1, 1));
+        try std.testing.expectEqual(@as(?TileId, grass), world.dense_layers.items(.store)[layer].uniformTile(0));
+        try std.testing.expectEqual(ChunkForm.open, world.levelChunkBlockedForm(level, 0));
+        try std.testing.expect(!world.levelBlocksMovement(level, 1, 1));
+        try std.testing.expect(!world.dense_layers.items(.render_changed)[layer]);
+        try std.testing.expect(!world.resident_layers_changed);
+    }
+
+    // One changed-chunk slot, so the next failures are the block pool and then,
+    // warmed, the composed-bits slot. Each OOM leaves the tile and the render flag.
+    try world.gpu_tiles.reserveChangedChunks(std.testing.allocator, 1);
     for (0..2) |warmed| {
         if (warmed == 1) _ = try world.dense_layers.items(.store)[layer].ensureAvailable(std.testing.allocator, world.chunkGeometry().blockCells(), 1);
         // Block remap (resize_fail_index) as well as fresh alloc: ArrayList growth
@@ -1316,26 +1420,28 @@ fn expectSparseIndexSetEqual(expected: []const u32, actual: []const u32) !void {
     try std.testing.expectEqualSlices(u32, expected_sorted, actual_sorted);
 }
 
-// The sparse rows on `level`, from a walk of every row, into `out`.
+// Chunk-local offsets of `level`'s live sparse rows, in chunk-run order, into `out`.
+// Offsets restart at 0 in each chunk.
 fn testLevelSparseRows(world: *const WorldSystem, level: u16, out: []u32) []u32 {
+    if (@as(usize, level) >= world.level_terrain.items.len) return out[0..0];
     var count: usize = 0;
-    for (world.sparse_tiles.items(.level_index), 0..) |row_level, row| {
-        if (row_level != level) continue;
-        out[count] = @intCast(row);
-        count += 1;
+    for (world.level_terrain.items[level].sparse_runs) |run| {
+        for (0..run.rows.len) |offset| {
+            out[count] = @intCast(offset);
+            count += 1;
+        }
     }
     return out[0..count];
 }
 
-// The rows of (`level`, `chunk`)'s sparse list, newest first, into `out`.
+// Chunk-local offsets of (`level`, `chunk`)'s live rows, `[0, len)`, into `out`.
 fn testChunkSparseRows(world: *const WorldSystem, level: u16, chunk: u32, out: []u32) []u32 {
-    var count: usize = 0;
-    var row = sparseChunkHead(world, level, chunk);
-    while (row != no_sparse_tile) : (row = world.sparse_tiles.items(.chunk_next)[row]) {
-        out[count] = row;
-        count += 1;
-    }
-    return out[0..count];
+    if (@as(usize, level) >= world.level_terrain.items.len) return out[0..0];
+    const runs = world.level_terrain.items[level].sparse_runs;
+    if (chunk >= runs.len) return out[0..0];
+    const len = runs[chunk].rows.len;
+    for (0..len) |offset| out[offset] = @intCast(offset);
+    return out[0..len];
 }
 
 test "each chunk's sparse list holds exactly the level's tiles in that chunk" {
@@ -1367,19 +1473,37 @@ test "each chunk's sparse list holds exactly the level's tiles in that chunk" {
 
     const chunks_x: u32 = 2;
     var level_buffer: [8]u32 = undefined;
+    var level_cells: [8]u32 = undefined;
     var chunk_buffer: [8]u32 = undefined;
+    var actual_cells: [8]u32 = undefined;
     for ([_]u16{ level0, level1 }) |level| {
-        const level_indices = testLevelSparseRows(&world, level, &level_buffer);
+        var level_count: usize = 0;
         var chunk: u32 = 0;
+        while (chunk < 4) : (chunk += 1) {
+            for (testChunkSparseRows(&world, level, chunk, &chunk_buffer)) |offset| {
+                const cell = sparseTileCellCoord(&world, level, chunk, offset);
+                level_cells[level_count] = world.cellIndex(cell.x, cell.y);
+                level_count += 1;
+            }
+        }
+        try std.testing.expectEqual(level_count, testLevelSparseRows(&world, level, &level_buffer).len);
+
+        chunk = 0;
         while (chunk < 4) : (chunk += 1) {
             var expected: std.ArrayList(u32) = .empty;
             defer expected.deinit(std.testing.allocator);
-            for (level_indices) |sparse_index| {
-                const cell = sparseTileCellCoord(&world, sparse_index);
-                const cell_chunk = @as(u32, cell.y / 2) * chunks_x + @as(u32, cell.x / 2);
-                if (cell_chunk == chunk) try expected.append(std.testing.allocator, sparse_index);
+            for (level_cells[0..level_count]) |cell| {
+                const x: u32 = cell % world.width;
+                const y: u32 = cell / world.width;
+                const cell_chunk = (y / 2) * chunks_x + (x / 2);
+                if (cell_chunk == chunk) try expected.append(std.testing.allocator, cell);
             }
-            try expectSparseIndexSetEqual(expected.items, testChunkSparseRows(&world, level, chunk, &chunk_buffer));
+            const offsets = testChunkSparseRows(&world, level, chunk, &chunk_buffer);
+            for (offsets, 0..) |offset, index| {
+                const cell = sparseTileCellCoord(&world, level, chunk, offset);
+                actual_cells[index] = world.cellIndex(cell.x, cell.y);
+            }
+            try expectSparseIndexSetEqual(expected.items, actual_cells[0..offsets.len]);
         }
     }
 
@@ -1388,7 +1512,7 @@ test "each chunk's sparse list holds exactly the level's tiles in that chunk" {
     try expectSparseIndexSetEqual(&.{}, testChunkSparseRows(&world, level0, 99, &chunk_buffer));
 }
 
-test "addSparseTile reserves its row before linking it, and a chunk list needs no allocation (FailingAllocator)" {
+test "addSparseTile reserves its row before publishing it, and a fresh chunk's first row allocates (FailingAllocator)" {
     var meta = try testWorldMeta();
     defer meta.deinit();
     var world = WorldSystem{
@@ -1403,47 +1527,130 @@ test "addSparseTile reserves its row before linking it, and a chunk list needs n
     const level0 = try world.addLevel(0);
     const deco = try world.requireTileByName(&meta, "deco_0");
     const marker = try world.requireTileByName(&meta, "grass_patchy");
-    var buffer: [4]u32 = undefined;
 
-    // The first add ever fails its row reservation: no row, nothing linked.
+    // The first add fails its row allocation: nothing published, and the run holds no bytes.
     {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
         world.allocator = failing.allocator();
         defer world.allocator = std.testing.allocator;
 
         try std.testing.expectError(error.OutOfMemory, world.addSparseTile(level0, 0, 0, deco, 0, .obstacle));
-        try std.testing.expectEqual(@as(usize, 0), world.sparse_tiles.len);
-        try std.testing.expectEqual(@as(usize, 0), testChunkSparseRows(&world, level0, 0, &buffer).len);
+        const run = world.level_terrain.items[level0].sparse_runs[0];
+        try std.testing.expectEqual(@as(usize, 0), run.rows.len);
+        try std.testing.expectEqual(@as(usize, 0), run.rows.capacity);
+        try std.testing.expectEqual(@as(u32, 0), world.sparse_live);
+    }
+    // The row buffer allocated, then the composed-bits reserve failed: the empty
+    // chunk releases that buffer and still publishes nothing.
+    {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+        world.allocator = failing.allocator();
+        defer world.allocator = std.testing.allocator;
+
+        try std.testing.expectError(error.OutOfMemory, world.addSparseTile(level0, 0, 0, deco, 0, .obstacle));
+        try std.testing.expect(failing.has_induced_failure);
+        const run = world.level_terrain.items[level0].sparse_runs[0];
+        try std.testing.expectEqual(@as(usize, 0), run.rows.len);
+        try std.testing.expectEqual(@as(usize, 0), run.rows.capacity);
+        try std.testing.expectEqual(@as(u32, 0), world.sparse_live);
     }
 
-    // With row capacity spare, a walkable tile in a fresh chunk of a level added
-    // after the first tile allocates nothing: every chunk head exists from level add.
+    // A fresh chunk's first row allocates. Three doubles then leave capacity 4, so
+    // the fourth row in that chunk allocates nothing.
     _ = try world.addSparseTile(level0, 0, 0, deco, 0, .obstacle);
-    const level1 = try world.addLevel(10);
+    try std.testing.expectEqual(@as(usize, 1), world.level_terrain.items[level0].sparse_runs[0].rows.capacity);
     {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
         world.allocator = failing.allocator();
         defer world.allocator = std.testing.allocator;
 
-        try std.testing.expect((try world.addSparseTile(level1, 3, 3, marker, 0, .marker)) == null);
-        try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+        try std.testing.expectError(error.OutOfMemory, world.addSparseTile(level0, 3, 3, marker, 0, .marker));
+        try std.testing.expect(failing.has_induced_failure);
+        const fresh = world.level_terrain.items[level0].sparse_runs[3];
+        try std.testing.expectEqual(@as(usize, 0), fresh.rows.len);
+        try std.testing.expectEqual(@as(usize, 0), fresh.rows.capacity);
     }
-    try expectSparseIndexSetEqual(&.{1}, testChunkSparseRows(&world, level1, 3, &buffer));
+    _ = try world.addSparseTile(level0, 0, 1, deco, 0, .obstacle);
+    try std.testing.expectEqual(@as(usize, 2), world.level_terrain.items[level0].sparse_runs[0].rows.capacity);
+    _ = try world.addSparseTile(level0, 1, 0, deco, 0, .obstacle);
+    try std.testing.expectEqual(@as(usize, 4), world.level_terrain.items[level0].sparse_runs[0].rows.capacity);
+    {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        world.allocator = failing.allocator();
+        defer world.allocator = std.testing.allocator;
+
+        try std.testing.expect((try world.addSparseTile(level0, 1, 1, marker, 0, .marker)) == null);
+        try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+        try std.testing.expect(!failing.has_induced_failure);
+    }
+    const grown = world.level_terrain.items[level0].sparse_runs[0];
+    try std.testing.expectEqual(@as(usize, 4), grown.rows.len);
+    try std.testing.expectEqual(@as(usize, 4), grown.rows.capacity);
     try expectSparseIndexConsistent(&world);
+}
+
+test "addSparseTile rolls back a window slot when the row and edited allocs succeed and the next alloc fails (FailingAllocator)" {
+    var meta = try testWorldMeta();
+    defer meta.deinit();
+    var world = WorldSystem{
+        .allocator = std.testing.allocator,
+        .width = 4,
+        .height = 4,
+        .tile_size = meta.tileSize(),
+        .chunk_size_tiles = 2,
+    };
+    defer world.deinit();
+    try world.buildCatalog(&meta);
+    const level = try world.addLevel(0);
+    const deco = try world.requireTileByName(&meta, "deco_0");
+    try world.setVisibleChunksForWorldRect(.{
+        .x = 0,
+        .y = 0,
+        .w = world.worldWidthPixels(),
+        .h = world.worldHeightPixels(),
+    }, 0, level);
+    try std.testing.expect(world_render.sparseTileInWindow(&world, level, 0, 0));
+    try std.testing.expectEqual(@as(usize, 0), world.sparse_window.edited.capacity);
+    const live = world.sparse_live;
+
+    // Row buffer, then the edited-list slot, then the composed-bits slot. The bits
+    // alloc is the one that fails. The empty run must not keep its buffer, and the
+    // window slot this call took must not stay reserved.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2, .resize_fail_index = 0 });
+    world.allocator = failing.allocator();
+    defer world.allocator = std.testing.allocator;
+    try std.testing.expectError(error.OutOfMemory, world.addSparseTile(level, 0, 0, deco, 0, .obstacle));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(world.sparse_window.edited.capacity > 0);
+    const run = world.level_terrain.items[level].sparse_runs[0];
+    try std.testing.expect(!run.window_reserved);
+    try std.testing.expectEqual(@as(usize, 0), world.sparse_window.pending_edits);
+    try std.testing.expectEqual(live, world.sparse_live);
+    try std.testing.expectEqual(@as(usize, 0), run.rows.len);
+    try std.testing.expectEqual(@as(usize, 0), run.rows.capacity);
 }
 
 // The sparse rows as sorted (level, cell, tile id) keys, into `out`.
 const TestSparseRowKey = struct { level: u16, cell: u32, tile_id: TileId };
 
 fn testSparseRowKeys(world: *const WorldSystem, out: []TestSparseRowKey) []TestSparseRowKey {
-    const rows = world.sparse_tiles.slice();
-    for (out[0..rows.len], 0..) |*key, row| key.* = .{
-        .level = rows.items(.level_index)[row],
-        .cell = rows.items(.cell_index)[row],
-        .tile_id = rows.items(.tile_id)[row],
-    };
-    std.mem.sort(TestSparseRowKey, out[0..rows.len], {}, testSparseRowKeyLessThan);
-    return out[0..rows.len];
+    var count: usize = 0;
+    for (world.level_terrain.items) |terrain| {
+        for (terrain.sparse_runs) |run| {
+            if (run.rows.len == 0) continue;
+            const rows = run.rows.slice();
+            const levels = rows.items(.level_index);
+            const cells = rows.items(.cell_index);
+            const tiles = rows.items(.tile_id);
+            for (levels, cells, tiles) |level, cell, tile| {
+                out[count] = .{ .level = level, .cell = cell, .tile_id = tile };
+                count += 1;
+            }
+        }
+    }
+    const keys = out[0..count];
+    std.mem.sort(TestSparseRowKey, keys, {}, testSparseRowKeyLessThan);
+    return keys;
 }
 
 fn testSparseRowKeyLessThan(_: void, lhs: TestSparseRowKey, rhs: TestSparseRowKey) bool {
@@ -1467,25 +1674,70 @@ fn testSparseRemovalWorld(meta: *const WorldTilesetMeta, level_count: u16) !Worl
     return world;
 }
 
-test "clearing a cell follows its chain's next row when a removal moves that row" {
+test "clearing a cell removes a blocking row swapped onto the cursor and leaves another chunk's rows in place" {
     var meta = try testWorldMeta();
     defer meta.deinit();
     var world = try testSparseRemovalWorld(&meta, 1);
     defer world.deinit();
     const deco = try world.requireTileByName(&meta, "deco_0");
     const tunnel = try world.requireTileByName(&meta, "cave_0");
-    // Y at (1, 1) is row 0; A then B at (6, 6), in another chunk, are rows 1 and 2.
+    // Chunk 0: a blocking row, a later blocker on another cell, then a second blocker
+    // of the cleared cell. Chunk 3 holds two rows that the clear must not move.
+    _ = try world.addSparseTile(0, 1, 1, deco, 0, .obstacle);
+    _ = try world.addSparseTile(0, 2, 2, deco, 0, .obstacle);
     _ = try world.addSparseTile(0, 1, 1, deco, 0, .obstacle);
     _ = try world.addSparseTile(0, 6, 6, deco, 0, .obstacle);
-    _ = try world.addSparseTile(0, 6, 6, deco, 0, .obstacle);
-    // Removing Y moves B into row 0, so (6, 6)'s chain walks row 0 then row 1, the
-    // last row: removing row 0 moves row 1 into it, and the walk must follow.
+    _ = try world.addSparseTile(0, 6, 5, deco, 0, .obstacle);
+    const other = world.level_terrain.items[0].sparse_runs[3];
+    const other_capacity = other.rows.capacity;
+    var other_cells: [2]u32 = undefined;
+    const row_cells = other.rows.items(.cell_index);
+    for (row_cells, 0..) |cell, offset| other_cells[offset] = cell;
+
     try std.testing.expect((try world.clearCellBlocking(0, 1, 1, tunnel)) != null);
-    try std.testing.expectEqual(@as(usize, 2), world.sparse_tiles.len);
+    try std.testing.expect(!world.levelBlocksMovement(0, 1, 1));
+    try std.testing.expect(world.levelBlocksMovement(0, 2, 2));
+    try std.testing.expectEqual(@as(u32, 3), world.sparse_live);
+    const kept = world.level_terrain.items[0].sparse_runs[3];
+    try std.testing.expectEqual(other_capacity, kept.rows.capacity);
+    const kept_cells = kept.rows.items(.cell_index);
+    try std.testing.expectEqualSlices(u32, &other_cells, kept_cells);
     try expectSparseIndexConsistent(&world);
+}
+
+test "clearing a chunk's last sparse row releases its storage and leaves another chunk's rows" {
+    var meta = try testWorldMeta();
+    defer meta.deinit();
+    var world = try testSparseRemovalWorld(&meta, 1);
+    defer world.deinit();
+    const deco = try world.requireTileByName(&meta, "deco_0");
+    const tunnel = try world.requireTileByName(&meta, "cave_0");
+    // Chunk 0 holds one row. Chunk 3 holds two; clearing chunk 0 must not move them.
+    _ = try world.addSparseTile(0, 1, 1, deco, 0, .obstacle);
+    _ = try world.addSparseTile(0, 6, 6, deco, 0, .obstacle);
+    _ = try world.addSparseTile(0, 6, 5, deco, 0, .obstacle);
+    try expectSparseIndexConsistent(&world);
+    const other = world.level_terrain.items[0].sparse_runs[3];
+    const other_capacity = other.rows.capacity;
+    var other_cells: [2]u32 = undefined;
+    for (other.rows.items(.cell_index), 0..) |cell, offset| other_cells[offset] = cell;
+
+    try std.testing.expect((try world.clearCellBlocking(0, 1, 1, tunnel)) != null);
+    const cleared = world.level_terrain.items[0].sparse_runs[0];
+    try std.testing.expectEqual(@as(usize, 0), cleared.rows.len);
+    try std.testing.expectEqual(@as(usize, 0), cleared.rows.capacity);
+    const kept = world.level_terrain.items[0].sparse_runs[3];
+    try std.testing.expectEqual(other_capacity, kept.rows.capacity);
+    try std.testing.expectEqualSlices(u32, &other_cells, kept.rows.items(.cell_index));
+    try std.testing.expectEqual(@as(u32, @intCast(kept.rows.len)), world.sparse_live);
+    try expectSparseIndexConsistent(&world);
+
     try std.testing.expect((try world.clearCellBlocking(0, 6, 6, tunnel)) != null);
-    try std.testing.expectEqual(@as(usize, 0), world.sparse_tiles.len);
-    try std.testing.expect(!world.levelBlocksMovement(0, 6, 6));
+    try std.testing.expect((try world.clearCellBlocking(0, 6, 5, tunnel)) != null);
+    try std.testing.expectEqual(@as(usize, 0), world.level_terrain.items[0].sparse_runs[0].rows.capacity);
+    try std.testing.expectEqual(@as(usize, 0), world.level_terrain.items[0].sparse_runs[3].rows.len);
+    try std.testing.expectEqual(@as(usize, 0), world.level_terrain.items[0].sparse_runs[3].rows.capacity);
+    try std.testing.expectEqual(@as(u32, 0), world.sparse_live);
     try expectSparseIndexConsistent(&world);
 }
 
@@ -1533,7 +1785,7 @@ test "removing sparse tiles at the first, middle, last, and sole list positions 
             .last => list.len - 1,
         };
         const removed = list[position];
-        const coord = sparseTileCellCoord(&world, removed);
+        const coord = sparseTileCellCoord(&world, removal.level, removal.chunk, removed);
         const before = testSparseRowKeys(&world, &before_buf);
         try std.testing.expect(world.levelBlocksMovement(removal.level, coord.x, coord.y));
 
@@ -1557,13 +1809,20 @@ test "removing sparse tiles at the first, middle, last, and sole list positions 
             after_index += 1;
         }
         try std.testing.expect(skipped);
-        // Every remaining tile still blocks its cell.
-        for (0..world.sparse_tiles.len) |row| {
-            const remaining = sparseTileCellCoord(&world, row);
-            try std.testing.expect(world.levelBlocksMovement(world.sparse_tiles.items(.level_index)[row], remaining.x, remaining.y));
+        // Every remaining live tile still blocks its cell.
+        var row_buf: [placements.len]u32 = undefined;
+        for (world.level_terrain.items, 0..) |_, level_index| {
+            const level: u16 = @intCast(level_index);
+            for (world.level_terrain.items[level_index].sparse_runs, 0..) |_, chunk_index| {
+                const chunk: u32 = @intCast(chunk_index);
+                for (testChunkSparseRows(&world, level, chunk, &row_buf)) |offset| {
+                    const remaining = sparseTileCellCoord(&world, level, chunk, offset);
+                    try std.testing.expect(world.levelBlocksMovement(level, remaining.x, remaining.y));
+                }
+            }
         }
     }
-    try std.testing.expectEqual(@as(usize, 0), world.sparse_tiles.len);
+    try std.testing.expectEqual(@as(u32, 0), world.sparse_live);
 }
 
 test "repeated sparse add and clear cycles keep rows, lists, and composed bits at the live count" {
@@ -1581,16 +1840,18 @@ test "repeated sparse add and clear cycles keep rows, lists, and composed bits a
     for (0..16) |cycle| {
         for (0..3) |_| _ = try world.addSparseTile(0, 1, 1, deco, 0, .obstacle);
         _ = try world.addSparseTile(0, 6, 6, deco, 0, .obstacle);
-        try std.testing.expectEqual(@as(usize, 5), world.sparse_tiles.len);
+        try std.testing.expectEqual(@as(u32, 5), world.sparse_live);
         try std.testing.expect((try world.clearCellBlocking(0, 1, 1, tunnel)) != null);
         try std.testing.expect((try world.clearCellBlocking(0, 6, 6, tunnel)) != null);
 
-        try std.testing.expectEqual(@as(usize, 1), world.sparse_tiles.len);
+        try std.testing.expectEqual(@as(u32, 1), world.sparse_live);
         try expectSparseIndexConsistent(&world);
         // No blocked cell remains, so the level holds no composed-bits slot.
         try std.testing.expectEqual(@as(usize, 0), liveSlotCount(world.level_terrain.items[0].blocked));
-        if (cycle == 0) row_capacity = world.sparse_tiles.capacity;
-        try std.testing.expectEqual(row_capacity, world.sparse_tiles.capacity);
+        const runs = world.level_terrain.items[0].sparse_runs;
+        if (cycle == 0) row_capacity = runs[0].rows.capacity;
+        try std.testing.expectEqual(row_capacity, runs[0].rows.capacity);
+        try std.testing.expectEqual(@as(usize, 0), runs[3].rows.capacity);
     }
 }
 
@@ -1615,7 +1876,7 @@ test "clearCellBlocking leaves non-blocking content and returns no event when no
     try std.testing.expectEqual(grass, world.denseTile(floor, 2, 2));
     try std.testing.expectEqual(grass, world.denseTile(overlay, 2, 2));
     try std.testing.expectEqual(invalid_tile_id, world.denseTile(floor, 3, 3));
-    try std.testing.expectEqual(@as(usize, 1), world.sparse_tiles.len);
+    try std.testing.expectEqual(@as(u32, 1), world.sparse_live);
     try std.testing.expectEqual(slots_before, liveSlotCount(world.level_terrain.items[0].blocked));
 
     // A blocking floor clears to the floor tile; the walkable overlay and decal stay.
@@ -1624,7 +1885,7 @@ test "clearCellBlocking leaves non-blocking content and returns no event when no
     try std.testing.expect((try world.clearCellBlocking(0, 2, 2, tunnel)) != null);
     try std.testing.expectEqual(tunnel, world.denseTile(floor, 2, 2));
     try std.testing.expectEqual(grass, world.denseTile(overlay, 2, 2));
-    try std.testing.expectEqual(@as(usize, 1), world.sparse_tiles.len);
+    try std.testing.expectEqual(@as(u32, 1), world.sparse_live);
     try std.testing.expect(!world.levelBlocksMovement(0, 2, 2));
 
     // A blocking floor tile could not make the cell walkable.
@@ -1661,7 +1922,7 @@ test "clearCellBlocking after its reserve allocates nothing and opens a solid ch
     try std.testing.expect(event != null);
     try std.testing.expectEqual(tunnel, world.denseTile(floor, 1, 1));
     try std.testing.expectEqual(invalid_tile_id, world.denseTile(overlay, 1, 1));
-    try std.testing.expectEqual(@as(usize, 0), world.sparse_tiles.len);
+    try std.testing.expectEqual(@as(u32, 0), world.sparse_live);
     try std.testing.expect(!world.levelBlocksMovement(0, 1, 1));
     try std.testing.expect(world.levelBlocksMovement(0, 0, 1));
     try expectSparseIndexConsistent(&world);
@@ -2052,15 +2313,20 @@ test "addSparseTile reserves the composed-bits slot before committing (FailingAl
     try world.buildCatalog(&meta);
     const tiles = try TerrainTestTiles.resolve(&world, &meta);
     const level = try world.addLevel(0);
-    // A walkable sparse tile warms every sparse list for chunk 0 and leaves it OPEN.
+    // A walkable sparse tile fills chunk 0's first slot and leaves it OPEN.
     _ = try world.addSparseTile(level, 0, 0, tiles.grass, 0, .floor);
     try std.testing.expectEqual(ChunkForm.open, world.levelChunkBlockedForm(level, 0));
     {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
         world.allocator = failing.allocator();
         defer world.allocator = std.testing.allocator;
         try std.testing.expectError(error.OutOfMemory, world.addSparseTile(level, 1, 1, tiles.deco, 0, .obstacle));
-        try std.testing.expectEqual(@as(usize, 1), world.sparse_tiles.len);
+        try std.testing.expect(failing.has_induced_failure);
+        const run = world.level_terrain.items[level].sparse_runs[0];
+        // The row buffer doubled, then the composed-bits reserve failed: the row
+        // stays unpublished and the grown capacity stays.
+        try std.testing.expectEqual(@as(usize, 1), run.rows.len);
+        try std.testing.expectEqual(@as(usize, 2), run.rows.capacity);
         var buffer: [2]u32 = undefined;
         try std.testing.expectEqual(@as(usize, 1), testChunkSparseRows(&world, level, 0, &buffer).len);
         try std.testing.expectEqual(ChunkForm.open, world.levelChunkBlockedForm(level, 0));
@@ -2071,7 +2337,7 @@ test "addSparseTile reserves the composed-bits slot before committing (FailingAl
     try std.testing.expectEqual(ChunkForm.mixed, world.levelChunkBlockedForm(level, 0));
 }
 
-test "addSparseTile fails as OutOfMemory at 2^32 - 1 rows held, before any reserve, linking and blocking nothing; one row short reaches the allocator" {
+test "addSparseTile fails as OutOfMemory at 2^32 - 1 rows held, before any reserve, publishing and blocking nothing; one row short reaches the allocator" {
     var meta = try testWorldMeta();
     defer meta.deinit();
     var world = WorldSystem{
@@ -2086,26 +2352,30 @@ test "addSparseTile fails as OutOfMemory at 2^32 - 1 rows held, before any reser
     const tiles = try TerrainTestTiles.resolve(&world, &meta);
     const level = try world.addLevel(0);
     _ = try world.addSparseTile(level, 0, 0, tiles.grass, 0, .floor);
-    const live_rows = world.sparse_tiles.len;
-    // The rows read `held` rows: the add checks only the length before its reserves, so no
-    // row memory backs the count. Restored before any reader walks the rows.
-    for ([_]usize{ no_sparse_tile, no_sparse_tile - 1 }) |held| {
-        world.sparse_tiles.len = held;
+    const live_rows = world.sparse_live;
+    // The add checks the population before its reserves, so the count needs no row
+    // memory behind it. Restored before any reader walks the rows. One short of the
+    // cap reaches `setCapacity` on a fresh chunk.
+    for ([_]u32{ no_sparse_tile, no_sparse_tile - 1 }) |held| {
+        world.sparse_live = held;
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
         world.allocator = failing.allocator();
-        const result = world.addSparseTile(level, 1, 1, tiles.deco, 0, .obstacle);
+        const result = world.addSparseTile(level, 2, 0, tiles.deco, 0, .obstacle);
         world.allocator = std.testing.allocator;
-        world.sparse_tiles.len = live_rows;
+        world.sparse_live = live_rows;
         try std.testing.expectError(error.OutOfMemory, result);
         // At the sentinel nothing is asked of the allocator; one row short, the row reserve is.
         try std.testing.expectEqual(held == no_sparse_tile - 1, failing.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 0), world.level_terrain.items[level].sparse_runs[1].rows.capacity);
         var buffer: [2]u32 = undefined;
         try std.testing.expectEqual(@as(usize, 1), testChunkSparseRows(&world, level, 0, &buffer).len);
-        try std.testing.expect(!world.levelBlocksMovement(level, 1, 1));
+        try std.testing.expectEqual(@as(usize, 0), testChunkSparseRows(&world, level, 1, &buffer).len);
+        try std.testing.expect(!world.levelBlocksMovement(level, 2, 0));
+        try std.testing.expectEqual(@as(u32, 1), world.sparse_live);
     }
     // With the rows below the sentinel, the same add commits.
-    _ = try world.addSparseTile(level, 1, 1, tiles.deco, 0, .obstacle);
-    try std.testing.expect(world.levelBlocksMovement(level, 1, 1));
+    _ = try world.addSparseTile(level, 2, 0, tiles.deco, 0, .obstacle);
+    try std.testing.expect(world.levelBlocksMovement(level, 2, 0));
 }
 
 // The batched-edit fixture's dense layers: level 0 a grass floor under a grass

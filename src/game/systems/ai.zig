@@ -45,6 +45,7 @@ const DataSystem = @import("../data_system.zig").DataSystem;
 const max_ai_memory_staleness = @import("../data_system.zig").max_ai_memory_staleness;
 const ai_memory_ring_capacity = @import("../data_system.zig").ai_memory_ring_capacity;
 const EntityId = @import("../data_system.zig").EntityId;
+const no_component_row = @import("../data_system/types.zig").no_component_row;
 const AiBehavior = @import("../data_system.zig").AiBehavior;
 const Faction = @import("../data_system.zig").Faction;
 const movement_range_alignment_items = @import("../data_system.zig").movement_range_alignment_items;
@@ -592,27 +593,28 @@ const AiGatherInputs = struct {
         return if (self.scope_dense_indices) |indices| indices.len else self.ai_slice.entities.len;
     }
 
-    // Think row `k`'s gather row, every column arbitration reads, or null without a movement
-    // body. Scalar per row: dense-index lookups into the movement, faction, level,
-    // perception, memory, and affect stores, with skips; threaded in windows.
+    // Think row `k`'s gather row, or null without a movement body. Reads that row's
+    // position, faction, and level columns and the perception, memory, and affect rows
+    // it names. Scalar per row; threaded in windows.
     fn gatherRow(self: *const AiGatherInputs, k: usize) ?AiGatherRow {
         const i: usize = if (self.scope_dense_indices) |indices| indices[k] else k;
         const ent = self.ai_slice.entities[i];
-        const mi = self.data.movementBodyDenseIndex(ent) orelse return null;
-        const maybe_faction = self.data.factionConst(ent);
-        const ent_faction = maybe_faction orelse .neutral;
+        if (self.ai_slice.movement_row[i] == no_component_row) return null;
+        const ent_faction = self.ai_slice.faction[i];
 
         // See AiConfig.focus_target's doc comment: only an explicit opt-in,
         // never populated for a row with no pursue gain at all.
         const gain_pursue = self.ai_slice.gain_pursues[i];
         const has_focus = self.focus_target != null and gain_pursue > 0;
+        const pos_x = self.ai_slice.previous_x[i];
+        const pos_y = self.ai_slice.previous_y[i];
 
         var row = AiGatherRow{
             .entity = ent,
-            .pos_x = self.movement.previous_x[mi],
-            .pos_y = self.movement.previous_y[mi],
+            .pos_x = pos_x,
+            .pos_y = pos_y,
             .faction = ent_faction,
-            .level = self.data.worldLevelConst(ent) orelse 0,
+            .level = self.ai_slice.level[i],
             .wander_amplitude = self.ai_slice.wander_amplitudes[i],
             .gains = .{
                 .wander = self.ai_slice.gain_wanders[i],
@@ -653,11 +655,12 @@ const AiGatherInputs = struct {
             .sep_x = 0,
             .sep_y = 0,
             .cohere = .{},
-            .resolved = .{ .goal_x = self.movement.previous_x[mi], .goal_y = self.movement.previous_y[mi] },
+            .resolved = .{ .goal_x = pos_x, .goal_y = pos_y },
         };
 
         if (self.perception_slice) |perception| {
-            if (self.data.aiPerceptionDenseIndex(ent)) |pidx| {
+            const pidx = self.ai_slice.perception_row[i];
+            if (pidx != no_component_row) {
                 row.threat = .{
                     .target_visible = perception.target_visible[pidx],
                     .nearest_threat = perception.nearest_threat[pidx],
@@ -673,7 +676,8 @@ const AiGatherInputs = struct {
         }
 
         if (self.memory_slice) |memory| {
-            if (self.data.aiMemoryDenseIndex(ent)) |midx| {
+            const midx = self.ai_slice.memory_row[i];
+            if (midx != no_component_row) {
                 row.memory = .{
                     .last_known_target = memory.last_known_target[midx],
                     .last_known_x = memory.last_known_x[midx],
@@ -697,7 +701,8 @@ const AiGatherInputs = struct {
         }
 
         if (self.affect_slice) |affect| {
-            if (self.data.aiAffectDenseIndex(ent)) |aidx| {
+            const aidx = self.ai_slice.affect_row[i];
+            if (aidx != no_component_row) {
                 row.drives = .{
                     .fear = affect.fear[aidx],
                     .curiosity = affect.curiosity[aidx],
@@ -707,7 +712,7 @@ const AiGatherInputs = struct {
             }
         }
 
-        row.interest = .{ .has_faction = maybe_faction != null };
+        row.interest = .{ .has_faction = self.ai_slice.has_faction[i] };
         return row;
     }
 };
@@ -1243,6 +1248,7 @@ fn writeAiIntentsJob(context: *anyopaque, range: ParallelRange, _: WorkerId) voi
 
 const testSpatialIndex = @import("spatial_index_test_support.zig").testSpatialIndex;
 const testHaloIndex = @import("spatial_index_test_support.zig").testHaloIndex;
+const buildInline = @import("spatial_index_test_support.zig").buildInline;
 
 fn expectAiGatherColumnsAligned(rows: *const std.MultiArrayList(AiGatherRow)) !void {
     const count = rows.len;
@@ -1290,11 +1296,85 @@ fn gatherInline(system: *AiSystem, inputs: AiGatherInputs) !void {
     _ = try system.gatherAiData(inputs, &threads, .{});
 }
 
-// The unstaggered think set over `view`, compacted inline.
-fn thinkSetInline(scope: *SimulationScopeSystem, view: *const SpatialIndexView) ![]const u32 {
+test "ai gather reads faction and level from the think row" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const entity = try data.createEntity();
+    try data.setMovementBody(entity, .{ .position = .{ .x = 12, .y = 34 }, .previous_position = .{ .x = 12, .y = 34 }, .velocity = .{ .x = 1, .y = 2 } });
+    try data.setAiAgent(entity, .{});
+    try data.setFaction(entity, .hostile);
+    try data.setWorldLevel(entity, 3);
+    const movement_index = data.movementBodyDenseIndex(entity).?;
+    var movement = data.movementBodySlice();
+    movement.previous_x[movement_index] = 90;
+    movement.previous_y[movement_index] = 80;
+    data.factions.setFaction(0, .player);
+    data.world_levels.set(0, 9);
+    const agents = data.aiAgentSliceConst();
+    try std.testing.expectEqual(@as(f32, 12), agents.previous_x[0]);
+    try std.testing.expectEqual(@as(f32, 34), agents.previous_y[0]);
+    try std.testing.expectEqual(Faction.hostile, agents.faction[0]);
+    try std.testing.expectEqual(@as(u16, 3), agents.level[0]);
+    try std.testing.expect(data.movementBodySliceConst().previous_x[movement_index] != 12);
+    try std.testing.expect(data.movementBodySliceConst().previous_y[movement_index] != 34);
+    try std.testing.expect(data.factionConst(entity).? != .hostile);
+    try std.testing.expect(data.worldLevelConst(entity).? != 3);
+    var system = AiSystem.init(std.testing.allocator);
+    defer system.deinit();
+    try gatherInline(&system, .{ .ai_slice = data.aiAgentSliceConst(), .movement = data.movementBodySliceConst(), .data = &data });
+    const gathered = system.rows.slice();
+    try std.testing.expectEqual(@as(usize, 1), system.rows.len);
+    try std.testing.expectEqual(@as(f32, 12), gathered.items(.pos_x)[0]);
+    try std.testing.expectEqual(@as(f32, 34), gathered.items(.pos_y)[0]);
+    try std.testing.expectEqual(Faction.hostile, gathered.items(.faction)[0]);
+    try std.testing.expectEqual(@as(u16, 3), gathered.items(.level)[0]);
+}
+
+fn thinkTestGeometry() spatial_index.IndexGeometry {
+    return .{
+        .tile_size = 32,
+        .chunk_size_tiles = @import("../world/system.zig").default_chunk_size_tiles,
+        .chunks_x = 64,
+        .chunks_y = 64,
+        .level_count = 1,
+    };
+}
+
+fn thinkTestGrid() SimulationScopeSystem.ThinkCellGrid {
+    const geometry = thinkTestGeometry();
+    const grid = spatial_index.cellGrid(geometry, 32);
+    const per_chunk: u32 = if (geometry.chunks_x == 0) 1 else @max(grid.cells_x / geometry.chunks_x, 1);
+    return .{
+        .cell_size = grid.cell_size,
+        .cells_x = grid.cells_x,
+        .cells_y = grid.cells_y,
+        .cells_per_chunk = per_chunk,
+    };
+}
+
+fn markThinkRowsAlwaysActive(data: *DataSystem) !void {
+    const count = data.ai_agents.len();
+    for (0..count) |row| {
+        const entity = data.aiAgentSliceConst().entities[row];
+        var metadata = data_test_support.simulationMetadata(data, entity) orelse continue;
+        if (metadata.always_active) continue;
+        metadata.always_active = true;
+        try data.setSimulationMetadata(entity, metadata);
+    }
+}
+
+// The full think set: order, population, index, merge. Inline.
+fn thinkSetInline(scope: *SimulationScopeSystem, data: *DataSystem) ![]const u32 {
     var threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
     defer threads.deinit();
-    return (try scope.compactCognition(view, 0, false, &threads, .{})).cognition;
+    try scope.reserveAiRows(data.ai_agents.len());
+    try markThinkRowsAlwaysActive(data);
+    try scope.orderThinkPhases(data, null, thinkTestGrid(), &threads, .{});
+    const halo = (try scope.gatherAiPopulations(data, null, &threads, .{})).population;
+    var index = spatial_index.SpatialIndexSystem.init(std.testing.allocator);
+    defer index.deinit();
+    _ = try buildInline(&index, data, .{ .entities = data.aiAgentSliceConst().entities, .rows = halo }, thinkTestGeometry(), .{});
+    return scope.mergeThinkSet(data, 0);
 }
 
 const data_test_support = @import("../data_system/test_support.zig");
@@ -2577,7 +2657,7 @@ test "ai serial and real threaded workers produce identical rows and intents on 
     var scope = SimulationScopeSystem.init(std.testing.allocator);
     defer scope.deinit();
     // The think set in the index's cell-major order, as the pipeline orders it.
-    const think_set = try thinkSetInline(&scope, &serial_view);
+    const think_set = try thinkSetInline(&scope, &serial_data);
     try std.testing.expect(think_set.len > 100);
 
     const base_cfg: AiConfig = .{ .intent_seed = 0x1234abcd, .focus_target = .{ .x = 300, .y = 200 }, .scope_dense_indices = think_set };
@@ -2606,6 +2686,12 @@ test "ai serial and real threaded workers produce identical rows and intents on 
         try fillParityAgents(&threaded_data);
         var threaded_spatial = try testSpatialIndex(&threaded_data);
         defer threaded_spatial.deinit();
+        var threaded_scope = SimulationScopeSystem.init(std.testing.allocator);
+        defer threaded_scope.deinit();
+        var order_threads = try ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
+        defer order_threads.deinit();
+        try threaded_scope.reserveAiRows(threaded_data.ai_agents.len());
+        try threaded_scope.orderThinkPhases(&threaded_data, null, thinkTestGrid(), &order_threads, .{});
         var cfg = base_cfg;
         cfg.items_per_range = items_per_range;
         cfg.max_worker_threads = 2;
@@ -2690,7 +2776,7 @@ test "separation and cohere give each row the same result in cell-major and cell
     const view = spatial_sys.view();
     var scope = SimulationScopeSystem.init(std.testing.allocator);
     defer scope.deinit();
-    const think_set = try thinkSetInline(&scope, &view);
+    const think_set = try thinkSetInline(&scope, &data);
     var frame = SimulationFrame.init(std.testing.allocator);
     defer frame.deinit();
     try frame.reserveStreams(2, 0, 16, 0, 0, 0);
@@ -2992,7 +3078,7 @@ test "ai computeBoundedSeparation matches a one-cell lane-order reference bit-fo
 
 // The index's default cell size, which `testSpatialIndex` builds at.
 const test_cell_size: f32 = (spatial_index.SpatialIndexConfig{}).cell_size;
-const test_separation_scan_radius: i32 = @intFromFloat(@ceil(separation_radius / test_cell_size));
+const test_separation_scan_radius: i32 = math.ceilToI32(separation_radius / test_cell_size);
 
 // Reconstructs the index's order from raw positions: with one faction, one level, and one
 // chunk it is (cell_y, cell_x, index), one stream whose lanes count every in-box entry, self

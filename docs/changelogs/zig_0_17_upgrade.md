@@ -107,7 +107,7 @@ The stale "removed in Zig 0.16" `usingnamespace` message is now version-neutral.
 
 - Version references are bumped to 0.17 in `CLAUDE.md`, `AGENTS.md`, `README.md`,
   `docs/setup.md`, `docs/development-workflow.md`, `docs/coding-standards.md`,
-  `build.zig` comments, `.claude/agents/*`, `.claude/workflows/*`, and `.grok/**`.
+  `build.zig` comments, `.claude/agents/*`, `.claude/workflows/*`, and `.cursor/**`.
 - `docs/setup.md` and `docs/development-workflow.md` now cover the `zig-pkg/`
   package location, the per-file Windows SDL check steps, and the Windows-host
   `PATH` prepend with its configure re-run.

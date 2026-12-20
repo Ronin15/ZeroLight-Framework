@@ -83,7 +83,7 @@ deterministic merge points.
 - Split completed roadmap slices into
   `docs/framework-implementation-slices-archive.md` and refreshed architecture,
   simulation-tier, rendering, and review docs under `docs/reviews/`.
-- Replaced `.grok/skills/` with `.claude/agents/`, added `CLAUDE.md`, and
+- Replaced `.cursor/skills/` with `.claude/agents/`, added `CLAUDE.md`, and
   updated agent workflow guidance.
 - Forced LLVM/LLD on native Linux GNU Debug builds via `build.zig` and fixed a
   Debug-only LLVM abort from `@Vector(4, bool)` mask stores in chunk visibility.
@@ -199,7 +199,7 @@ Benchmarks now treat navigation as a first-class stress surface:
   sprite shader path.
 - `tools/bench_run.py` supports scripted benchmark invocation; `tools/README.md`
   documents tooling usage.
-- `.grok/skills/` was removed; `.claude/agents/` and workflow scripts replaced
+- `.cursor/skills/` was removed; `.claude/agents/` and workflow scripts replaced
   repo-local Grok guidance.
 - GPU review docs were added under `docs/reviews/` for device/buffer/pipeline/
   texture paths.

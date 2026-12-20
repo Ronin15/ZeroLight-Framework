@@ -1,6 +1,6 @@
 ## Slice 73: Data-Driven Cognition
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 33](slice-33.md) (landed; archive [31](../archive/slice-31.md), [32](../archive/slice-32.md)), [Slice 49](slice-49.md) · Before: [42](slice-42.md), [55](slice-55.md), [56](slice-56.md), [61](slice-61.md), [63](slice-63.md), [68B](slice-68b.md), [71A](slice-71a.md), [71C](slice-71c.md), [71D](slice-71d.md), [75](slice-75.md) · Track: [Emergent AI](../tracks/emergent-ai.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 33](slice-33.md) (landed; archive [31](../archive/slice-31.md), [32](../archive/slice-32.md)), [Slice 49](slice-49.md) · Before: [42](slice-42.md), [55](slice-55.md), [56](slice-56.md), [61](slice-61.md), [63](slice-63.md), [68B](slice-68b.md), [71A](slice-71a.md), [71C](slice-71c.md), [71D](slice-71d.md), [75](../archive/slice-75.md) · Track: [Emergent AI](../tracks/emergent-ai.md)
 
 **Status: not started.** Owner direction 2026-10-08; gates every open slice
 that adds a drive or behavior.
@@ -12,7 +12,7 @@ uses existing signals and goals is a content change, never per-drive or
 per-behavior code. Per-agent cost follows the drives and behaviors its
 archetype uses, never catalog size, so cognition stays affordable for every
 agent in every world, including far from the observer at the slower ticks
-of Slice 75 (`.grok/rules/engine-design.md` § Target scale).
+of Slice 75 (`.cursor/rules/engine-design.mdc` § Target scale).
 
 ### Current foundation
 
@@ -54,11 +54,12 @@ sized to today's four drives and five behaviors:
   per-drive bars and per-behavior colours.
 - No task layer: a decision resolves one goal (`GoalResolution`); multi-step
   work (dig, haul, build) has no representation.
-- Cognition runs only inside the cognition halo at a 1-in-4 stagger
-  (`src/game/simulation_scope.zig` `cognition_halo_chunks`,
-  `cognition_stagger_n`); beyond the tier bands entities are `dormant`.
-  Slice 75 replaces that with slower ticks.
-- `.grok/rules/simulation.md` § AI and affect ("appends an `AiAffectDrive`
+- Distance from the observer sets a band and a think cadence
+  (`src/game/simulation_scope.zig`: `cognition` / `locomotion` /
+  `kinematic` / `lowest` at cadences 4 / 16 / 32 / 64). Agents are never
+  `dormant`. Slice 75's bands and slower ticks have landed. The per-agent
+  think interval below is still this slice's work.
+- `.cursor/rules/simulation.mdc` § AI and affect ("appends an `AiAffectDrive`
   tag, its columns, one appraisal path, and one weight-table row") and the
   Emergent AI track's former add-a-feeling procedure encode the one-at-a-time
   shape.
@@ -71,13 +72,13 @@ sized to today's four drives and five behaviors:
   content; no per-drive or per-behavior code; sparse couplings and
   per-archetype behavior sets; a data-driven task/sequence layer under
   utility selection; the `u8` mask cap and the
-  `.grok/rules/simulation.md` § AI and affect edit land with the design.
+  `.cursor/rules/simulation.mdc` § AI and affect edit land with the design.
 - Owner decisions (2026-10-08): factions are content, owned here (63 builds
   on them); only NPCs whose archetype can dig or has a reason to go
   underground choose goals on other levels, authored as archetype data and
   run by the task layer.
 - Data resolves at load into dense ids and tables; hot paths never parse
-  content or hash names (`.grok/rules/simulation.md` § AI and affect).
+  content or hash names (`.cursor/rules/simulation.mdc` § AI and affect).
 - Engine code provides a fixed set of signal and goal primitives
   (perception, memory, stimuli, markers, neighbors, focus; today's
   pursue/flee/investigate/cohere/wander goals) that content composes. The
@@ -88,7 +89,7 @@ sized to today's four drives and five behaviors:
   tree. Task progress is persistent per-agent state.
 - Per-agent storage and work follow the archetype's drives, behaviors, and
   nonzero couplings; catalogs grow at load; nothing is sized to a fixed
-  drive or behavior count (`.grok/rules/budgets-capacities.md`).
+  drive or behavior count (`.cursor/rules/budgets-capacities.mdc`).
 - 73 owns the per-agent think interval; 55's idle coasting and 75's
   distance bands are inputs to it. Drive decay and task timing are defined
   per elapsed step, so a slower tick lowers fidelity without changing
@@ -101,8 +102,8 @@ sized to today's four drives and five behaviors:
   them by index cell first, O(due agents). An unordered think set stays
   correct but loses neighbor-block reuse.
 - Serial equals threaded, SIMD equals scalar, and same-seed runs are
-  bit-identical (`.grok/rules/threading.md`,
-  `.grok/rules/memory-performance.md`, `.grok/rules/simulation.md`
+  bit-identical (`.cursor/rules/threading.mdc`,
+  `.cursor/rules/memory-performance.mdc`, `.cursor/rules/simulation.mdc`
   § Determinism).
 - Persistent cognition state is `DataSystem`-owned, classified for 49/64B,
   and included in 46's v1; content fingerprints join 46's content
@@ -110,13 +111,14 @@ sized to today's four drives and five behaviors:
 - Provides: 42 drives, coupling, and mood as content; 55's coast class as
   behavior data; 56 attack, 61 `need`/`forage`, 63 social impulses, 68B
   retaliation, 71A patrol/follow/return-home, 71C cover goals, 71D trade as
-  content plus any new primitive; 63 factions; 75 runs cognition at slower
-  ticks through the think interval.
+  content plus any new primitive; 63 factions; 75 already runs cognition
+  at slower ticks by band; this slice's think interval takes that band as
+  one input.
 - VoidLight reference: none; VoidLight behaviors are hand-coded classes.
 
 ### Checklist
 
-- [ ] `.grok/rules/simulation.md` § AI and affect rewritten for
+- [ ] `.cursor/rules/simulation.mdc` § AI and affect rewritten for
       catalog-defined drives and behaviors, in the same change as the
       design.
 - [ ] Drive catalog in content (defaults, decay, thresholds, appraisal
@@ -164,7 +166,7 @@ sized to today's four drives and five behaviors:
 - [ ] A `cognition-scale` bench group (agent count, catalog size, and
       archetype set size, three points each) shows per-agent cost flat in
       catalog size and linear in agent count and used set size
-      (`.grok/rules/tests-benchmarks.md`).
+      (`.cursor/rules/tests-benchmarks.mdc`).
 - [ ] `ai`, `ai-affect`, and `production-step` show no regression against a baseline
       taken before the first change.
 - [ ] `zig build verify` passes.

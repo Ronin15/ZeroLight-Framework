@@ -2,30 +2,28 @@
 // All rights reserved.
 // Licensed under the MIT License - see LICENSE file for details
 
-//! `scope-cognition`: the think set alone (`compactCognition`) over a halo index built once
-//!   untimed: `spread` over N entities on 16 x-chunks whose levels (`index % 5`) give a
-//!   mixed-tier population (cognition, locomotion, kinematic, dormant), `dense_chunk` with
-//!   every agent in one chunk (one index record), whose ranges split the chunk. Pass shape: linear in the H indexed
-//!   rows in both layouts. The tuned case follows the production tuner and stays inline while
-//!   its batch is under the gate; the main thread's share (the window merges) is flat per row.
-//!   Asserts check a fixed threaded case dispatches the pass to workers at one range per
-//!   aligned range of rows, one record for `dense_chunk`, every case's think set equal
-//!   to the serial pass's, and every indexed row counted once, thinking or skipped; on
-//!   `spread`, untimed after the measured passes, the collision bounds and AI halo gathers,
-//!   the tier policy, and the chunk derive at the case's controls dispatch the same way. Item
-//!   code `layout * 10^6 + agents` (layout 0 `spread`, 1 `dense_chunk`). Prints `indexed=`
-//!   (H) and `thinking=`; `--details` adds `main=` with `main_per_item=` (per indexed row).
+//! `scope-cognition`: the think set alone (`mergeThinkSet`) over the whole AI index,
+//!   built once, untimed. Thinking is the due subset of every indexed agent.
+//!   `spread` and `dense_chunk`: `thinking + skips ==` keyed rows, and thinking < indexed.
+//!   `interleaved_runs` is the always-active group and the phase-0 residue, alternating
+//!   cells in one chunk; thinking equals agents. The assert is both runs non-empty, the
+//!   other cognition residues empty, a phase-0 row before the last always-active row,
+//!   and nondecreasing cell prefixes. The merge stays inline. No cognition tuner and no
+//!   worker dispatch. `spread` places N entities on 16 x-chunks whose levels (`index % 5`)
+//!   mix the bands. `dense_chunk` keeps `indexed == agents` and one index record.
+//!   On `spread`, untimed after the measured passes, the AI gather, the tier policy, and
+//!   the chunk derive at the case's controls dispatch.
+//!   Item code `layout * 10^6 + agents` (layout 0 `spread`, 1 `dense_chunk`,
+//!   2 `interleaved_runs`). Prints `indexed=` (H) and `thinking=`; `--details` adds
+//!   `main=` with `main_per_item=` (per thinking row).
 
 const std = @import("std");
 const BatchStats = @import("../app/thread_system.zig").BatchStats;
 const ThreadSystem = @import("../app/thread_system.zig").ThreadSystem;
-const offMainNs = @import("../app/thread_system.zig").offMainNs;
 const math = @import("../core/math.zig");
 const DataSystem = @import("../game/data_system.zig").DataSystem;
 const IndexGeometry = @import("../game/systems/spatial_index.zig").IndexGeometry;
-const SpatialIndexView = @import("../game/systems/spatial_index.zig").SpatialIndexView;
 const SpatialIndexSystem = @import("../game/systems/spatial_index.zig").SpatialIndexSystem;
-const CognitionResult = @import("../game/systems/simulation_scope.zig").CognitionResult;
 const SimulationScopeSystem = @import("../game/systems/simulation_scope.zig").SimulationScopeSystem;
 const ScopeConfig = @import("../game/systems/simulation_scope.zig").ScopeConfig;
 const RangeOutputStream = @import("../game/simulation.zig").RangeOutputStream;
@@ -35,6 +33,13 @@ const ActiveRegion = @import("../game/simulation_scope.zig").ActiveRegion;
 const tierForChunkDistance = @import("../game/simulation_scope.zig").tierForChunkDistance;
 const cognition_halo_chunks = @import("../game/simulation_scope.zig").cognition_halo_chunks;
 const cognition_stagger_n = @import("../game/simulation_scope.zig").cognition_stagger_n;
+const band_residue_n = @import("../game/simulation_scope.zig").band_residue_n;
+const SimulationTier = @import("../game/simulation_scope.zig").SimulationTier;
+
+fn thinkGroupIndex(tier: SimulationTier, residue: u8) usize {
+    return 1 + @as(usize, @intCast(@backingInt(tier))) * @as(usize, band_residue_n) + residue;
+}
+const keep_stagger_phase = @import("../game/simulation_scope.zig").keep_stagger_phase;
 const fixtures = @import("fixtures.zig");
 const suite = @import("suite.zig");
 
@@ -76,18 +81,20 @@ pub const cognition_group = suite.BenchmarkGroup{
     .write_workload = writeCognitionWorkload,
 };
 
-// `spread` banded over the x-chunks; `dense_chunk` puts every agent in chunk (0, 0).
-const CognitionLayout = enum(u8) { spread, dense_chunk };
+// `spread` banded over the x-chunks; `dense_chunk` puts every agent in chunk (0, 0);
+// `interleaved_runs` alternates always-active and phase 0 across that chunk's cells.
+const CognitionLayout = enum(u8) { spread, dense_chunk, interleaved_runs };
 const CognitionCode = suite.ItemCode(struct { layout: CognitionLayout, agents: u32 }, &.{6});
 
-// Each layout at the event-scale sizes.
+// Each layout at the event-scale sizes. The first two blocks stay layout 0 and 1.
 const cognition_item_counts = cognitionCodes(&suite.event_scale_counts);
 
-fn cognitionCodes(comptime counts: []const usize) [2 * counts.len]usize {
-    var codes: [2 * counts.len]usize = undefined;
+fn cognitionCodes(comptime counts: []const usize) [3 * counts.len]usize {
+    var codes: [3 * counts.len]usize = undefined;
     for (counts, 0..) |count, index| {
         codes[index] = CognitionCode.of(.{ .layout = .spread, .agents = count });
         codes[counts.len + index] = CognitionCode.of(.{ .layout = .dense_chunk, .agents = count });
+        codes[2 * counts.len + index] = CognitionCode.of(.{ .layout = .interleaved_runs, .agents = count });
     }
     return codes;
 }
@@ -147,6 +154,35 @@ fn createDenseChunkFixture(allocator: std.mem.Allocator, count: usize) !DataSyst
     return data;
 }
 
+// `count` cognition-tier bodies in chunk (0, 0). Cell is `index % 64` on the 8×8 grid,
+// cell size 32, position inside that cell. Even cells are always-active; odd cells are phase 0.
+fn createInterleavedRunsFixture(allocator: std.mem.Allocator, count: usize) !DataSystem {
+    var data = DataSystem.init(allocator);
+    errdefer data.deinit();
+    const cells_per_edge: usize = chunk_size_tiles;
+    const cells = cells_per_edge * cells_per_edge;
+    for (0..count) |index| {
+        const entity = try data.createEntity();
+        const cell = index % cells;
+        const local_x: f32 = @floatFromInt(cell % cells_per_edge);
+        const local_y: f32 = @floatFromInt(cell / cells_per_edge);
+        const position = math.Vec2{
+            .x = local_x * tile_size + 8.0,
+            .y = local_y * tile_size + 8.0,
+        };
+        const always_active = cell % 2 == 0;
+        try data.setMovementBody(entity, .{ .position = position, .previous_position = position });
+        try data.setAiAgent(entity, .{ .active_behavior = .wander });
+        try data.setSimulationMetadata(entity, .{
+            .tier = .cognition,
+            .chunk = .{ .x = 0, .y = 0 },
+            .stagger_phase = if (always_active) keep_stagger_phase else 0,
+            .always_active = always_active,
+        });
+    }
+    return data;
+}
+
 fn runCognitionCase(allocator: std.mem.Allocator, io: std.Io, options: suite.Options, case: suite.BenchmarkCase, item_count: usize) !suite.RunStats {
     if (suite.skipIfWorkersUnavailable(case)) |skip| return skip;
 
@@ -154,11 +190,13 @@ fn runCognitionCase(allocator: std.mem.Allocator, io: std.Io, options: suite.Opt
     var data = switch (fields.layout) {
         .spread => try createSpreadFixture(allocator, fields.agents),
         .dense_chunk => try createDenseChunkFixture(allocator, fields.agents),
+        .interleaved_runs => try createInterleavedRunsFixture(allocator, fields.agents),
     };
     defer data.deinit();
     var scope = SimulationScopeSystem.init(allocator);
     defer scope.deinit();
     try scope.reserve(fields.agents);
+    try scope.reserveAiRows(fields.agents);
     var threads = try fixtures.initRequiredCaseThreads(allocator, io, case);
     defer threads.deinit();
     const thread_ptr = &threads;
@@ -168,87 +206,154 @@ fn runCognitionCase(allocator: std.mem.Allocator, io: std.Io, options: suite.Opt
     defer setup_threads.deinit();
     var spatial_index = SpatialIndexSystem.init(allocator);
     defer spatial_index.deinit();
-    const halo = (try scope.gatherAiPopulations(&data, cognitionHaloRegion(), &setup_threads, .{})).halo;
+    const geometry = index_geometry;
+    const grid = @import("../game/systems/spatial_index.zig").cellGrid(geometry, 32);
+    const per_chunk: u32 = if (geometry.chunks_x == 0) 1 else @max(grid.cells_x / geometry.chunks_x, 1);
+    try scope.orderThinkPhases(&data, cognitionHaloRegion(), .{
+        .cell_size = grid.cell_size,
+        .cells_x = grid.cells_x,
+        .cells_y = grid.cells_y,
+        .cells_per_chunk = per_chunk,
+    }, &setup_threads, .{});
+    const halo = (try scope.gatherAiPopulations(&data, cognitionHaloRegion(), &setup_threads, .{})).population;
     _ = try spatial_index.build(&data, .{ .entities = data.aiAgentSliceConst().entities, .rows = halo }, index_geometry, &setup_threads, .{});
     const view = spatial_index.view();
     const indexed = view.entryCount();
     if (fields.layout == .dense_chunk) std.debug.assert(view.recordCount() == 1 and indexed == fields.agents);
-    // The inline pass's think set, untimed: every case must match it.
-    const serial_think = blk: {
-        var reference = SimulationScopeSystem.init(allocator);
-        defer reference.deinit();
-        break :blk try allocator.dupe(u32, (try reference.compactCognition(&view, 0, true, &setup_threads, .{})).cognition);
-    };
-    defer allocator.free(serial_think);
 
+    var first_think: ?[]u32 = null;
+    defer if (first_think) |rows| allocator.free(rows);
     var warm = suite.Warmup.init(options, case, 0);
-    while (warm.next(suite.tunerSettled(&scope.cognition_tuner))) _ = try runCognitionOnce(&scope, &view, thread_ptr, case);
-    const cognition_tuner_start = suite.TunerStart.of(&scope.cognition_tuner, case);
+    while (warm.next(true)) {
+        const cognition = runCognitionOnce(&scope, &data);
+        if (first_think == null) first_think = try allocator.dupe(u32, cognition);
+        std.debug.assert(std.mem.eql(u32, first_think.?, cognition));
+    }
 
     var accumulator = suite.StatsAccumulator.init(item_count);
     var think_rows: usize = 0;
     var main_total: u128 = 0;
     for (0..options.iterations) |_| {
         const start_ns = suite.nowNs(io);
-        const result = try runCognitionOnce(&scope, &view, thread_ptr, case);
+        const cognition = runCognitionOnce(&scope, &data);
         const end_ns = suite.nowNs(io);
         const elapsed_ns = suite.elapsedNs(start_ns, end_ns);
-        try suite.checkStageDispatched(case, thread_ptr, case.stageItemsPerRange(scope_range_alignment_items), result.perf.batch);
-        try suite.checkFixedRangeCount(case, thread_ptr, case.stageItemsPerRange(scope_range_alignment_items), result.perf.batch);
-        accumulator.record(elapsed_ns, result.perf.batch);
-        main_total += elapsed_ns -| offMainNs(result.perf.batch);
-        std.debug.assert(std.mem.eql(u32, serial_think, result.cognition));
-        think_rows = result.cognition.len;
-        // Every indexed row thinks or is skipped, once, and each range scans exactly its own
-        // cell-major positions.
-        std.debug.assert(think_rows + scope.perf.stagger_skips == indexed);
-        std.debug.assert(result.perf.batch.range_count == scope.range_tallies.items.len);
-        for (scope.range_tallies.items, 0..) |slot, range_index| {
-            const range_start = range_index * result.perf.batch.items_per_range;
-            std.debug.assert(slot.value.count + slot.value.perf.stagger_skips == @min(result.perf.batch.items_per_range, indexed - range_start));
-        }
+        accumulator.record(elapsed_ns, .{});
+        main_total += elapsed_ns;
+        if (first_think == null) first_think = try allocator.dupe(u32, cognition);
+        std.debug.assert(std.mem.eql(u32, first_think.?, cognition));
+        think_rows = cognition.len;
     }
 
+    std.debug.assert(first_think != null);
+    checkMergeShape(fields.layout, fields.agents, indexed, think_rows, &scope, &data, first_think.?, grid.cell_size, grid.cells_x, grid.cells_y, per_chunk, geometry.chunks_x);
     if (fields.layout == .spread) try checkScopeStagesDispatched(allocator, &scope, &data, thread_ptr, case);
     var stats = accumulator.finish();
+    // Not a dispatch: leave the workers cell empty.
+    stats.batch_carried = false;
     stats.items_per_second = suite.itemsPerSecond(fields.agents, stats.mean_ns);
     if (stats.iterations > 0) stats.main_ns = @intCast(main_total / stats.iterations);
     stats.candidate_pairs = indexed;
     stats.output_count = think_rows;
-    if (case.adaptive) stats.work_tuning = suite.workTuningSummary(&scope.cognition_tuner, cognition_tuner_start);
     return stats;
 }
 
-// Untimed, after the measured passes: the collision bounds gather, the AI halo gather, the
-// tier policy, and the chunk derive at the case's controls over the spread layout's mixed
-// tiers. Each runs over its rows, and a fixed threaded case dispatches each, one range per
-// aligned range of rows.
+// Untimed, after the measured passes: the AI gather, the tier policy, and the chunk
+// derive at the case's controls over the spread layout's mixed tiers. Each runs over
+// its rows, and a fixed threaded case dispatches each.
 fn checkScopeStagesDispatched(allocator: std.mem.Allocator, scope: *SimulationScopeSystem, data: *DataSystem, thread_system: *ThreadSystem, case: suite.BenchmarkCase) !void {
     const range = case.stageItemsPerRange(scope_range_alignment_items);
-    const collision = try scope.gatherCollisionBoundsIndices(data, thread_system, scopeConfig(case));
-    if (collision.indices == null) return error.ScopeGatherFixtureAllActive;
     const ai = try scope.gatherAiPopulations(data, cognitionHaloRegion(), thread_system, scopeConfig(case));
     var commands = RangeOutputStream(StructuralCommand).init(allocator);
     defer commands.deinit();
     const tier_policy = try scope.queueTierChanges(data, visibleRegion(), &commands, thread_system, scopeConfig(case));
-    const chunk_derive = scope.deriveChunks(data, thread_system, .{ .tile_size = tile_size, .chunk_size_tiles = chunk_size_tiles, .width = grid_tiles, .height = grid_tiles }, scopeConfig(case));
-    for ([_]BatchStats{ collision.perf.batch, ai.perf.batch, tier_policy, chunk_derive }) |batch| {
+    const chunk_derive = try scope.deriveChunks(data, thread_system, .{ .tile_size = tile_size, .chunk_size_tiles = chunk_size_tiles, .width = grid_tiles, .height = grid_tiles }, scopeConfig(case));
+    for ([_]BatchStats{ ai.perf.batch, tier_policy, chunk_derive }) |batch| {
         if (batch.item_count == 0) return error.ScopeStageSkipped;
         try suite.checkStageDispatched(case, thread_system, range, batch);
         try suite.checkFixedRangeCount(case, thread_system, range, batch);
     }
 }
 
-fn runCognitionOnce(scope: *SimulationScopeSystem, view: *const SpatialIndexView, thread_system: *ThreadSystem, case: suite.BenchmarkCase) !CognitionResult {
-    return scope.compactCognition(view, 0, true, thread_system, scopeConfig(case));
+fn runCognitionOnce(scope: *SimulationScopeSystem, data: *const DataSystem) []const u32 {
+    return scope.mergeThinkSet(data, 0);
+}
+
+fn checkMergeShape(
+    layout: CognitionLayout,
+    agents: u32,
+    indexed: usize,
+    thinking: usize,
+    scope: *const SimulationScopeSystem,
+    data: *const DataSystem,
+    result: []const u32,
+    cell_size: f32,
+    cells_x: u32,
+    cells_y: u32,
+    cells_per_chunk: u32,
+    chunks_x: u32,
+) void {
+    switch (layout) {
+        .spread, .dense_chunk => {
+            const skips = scope.perf.stagger_skips;
+            std.debug.assert(skips != 0);
+            std.debug.assert(thinking > 0);
+            std.debug.assert(thinking + skips == indexed);
+            std.debug.assert(thinking < indexed);
+        },
+        .interleaved_runs => {
+            std.debug.assert(scope.group_end[0] > 0);
+            const phase0 = thinkGroupIndex(.cognition, 0);
+            std.debug.assert(scope.group_end[phase0] > scope.group_end[phase0 - 1]);
+            var residue: u8 = 1;
+            while (residue < band_residue_n) : (residue += 1) {
+                const group = thinkGroupIndex(.cognition, residue);
+                std.debug.assert(scope.group_end[group] == scope.group_end[group - 1]);
+            }
+            std.debug.assert(scope.perf.stagger_skips == 0);
+            std.debug.assert(thinking == agents and thinking == indexed);
+            std.debug.assert(result.len == thinking);
+            const agents_slice = data.aiAgentSliceConst();
+            const previous_x = agents_slice.previous_x;
+            const previous_y = agents_slice.previous_y;
+            const always_active = agents_slice.always_active;
+            const phase = agents_slice.stagger_phase;
+            var saw_phase0 = false;
+            var phase0_before_last_aa = false;
+            var previous_cell: u32 = 0;
+            var have_cell = false;
+            for (result) |row| {
+                const index: usize = row;
+                std.debug.assert(index < always_active.len);
+                if (!always_active[index] and phase[index] == 0) saw_phase0 = true;
+                if (always_active[index] and saw_phase0) phase0_before_last_aa = true;
+                const cell = cellPrefix(previous_x[index], previous_y[index], cell_size, cells_x, cells_y, cells_per_chunk, chunks_x);
+                if (have_cell) std.debug.assert(cell >= previous_cell);
+                previous_cell = cell;
+                have_cell = true;
+            }
+            std.debug.assert(have_cell and phase0_before_last_aa);
+        },
+    }
+}
+
+// Chunk then local cell, from the position the fixture stored on the row.
+fn cellPrefix(x: f32, y: f32, cell_size: f32, cells_x: u32, cells_y: u32, cells_per_chunk: u32, chunks_x: u32) u32 {
+    const cx = math.worldPosToCell(x, cell_size, cells_x);
+    const cy = math.worldPosToCell(y, cell_size, cells_y);
+    const per = if (cells_per_chunk == 0) 1 else cells_per_chunk;
+    const across = if (chunks_x == 0) 1 else chunks_x;
+    const chunk_x = cx / per;
+    const chunk_y = cy / per;
+    return ((chunk_y * across + chunk_x) * per + cy % per) * per + cx % per;
 }
 
 // `candidate_pairs` holds the indexed rows and `output_count` the rows that think; `main` is
-// the time outside the pass's worker dispatch.
+// the whole merge. There is no worker dispatch.
 fn writeCognitionWorkload(writer: *std.Io.Writer, stats: suite.RunStats, view: suite.WorkloadView) std.Io.Writer.Error!void {
     try writer.print("indexed={} thinking={}", .{ stats.candidate_pairs, stats.output_count });
     if (view == .summary) return;
-    try suite.writeMainShare(writer, stats, stats.candidate_pairs);
+    try suite.writeMainShare(writer, stats, stats.output_count);
 }
 
 // Scope-pass threading config for a case: adaptive cases let the tuner train (null range);

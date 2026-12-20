@@ -11,6 +11,9 @@ const types = @import("types.zig");
 const EntityId = types.EntityId;
 const AiBehavior = types.AiBehavior;
 const AiAgent = types.AiAgent;
+const Faction = types.Faction;
+const SimulationTier = @import("../simulation_scope.zig").SimulationTier;
+const no_component_row = types.no_component_row;
 const max_ai_wander_amplitude = types.max_ai_wander_amplitude;
 const max_ai_gain = types.max_ai_gain;
 const ConstAiAgentSlice = types.ConstAiAgentSlice;
@@ -31,8 +34,11 @@ pub fn validateAiAgent(agent: AiAgent) !void {
     if (!std.math.isFinite(agent.wander_amplitude) or agent.wander_amplitude < 0 or agent.wander_amplitude > max_ai_wander_amplitude) {
         return error.InvalidAiAgent;
     }
-    if (!std.math.isFinite(agent.sticky_bonus) or agent.sticky_bonus < 0) return error.InvalidAiAgent;
+    if (!std.math.isFinite(agent.sticky_bonus) or agent.sticky_bonus < 0 or agent.sticky_bonus > max_ai_gain) return error.InvalidAiAgent;
     if (agent.commitment_max_steps > types.max_ai_commitment_max_steps) return error.InvalidAiAgent;
+    if (agent.commitment_remaining > types.max_ai_commitment_max_steps) return error.InvalidAiAgent;
+    // Ingress seed; the think write does not call this.
+    if (!std.math.isFinite(agent.last_score) or agent.last_score < 0 or agent.last_score > max_ai_gain) return error.InvalidAiAgent;
 }
 
 pub fn validateSteeringAgent(agent: SteeringAgent) !void {
@@ -63,7 +69,7 @@ pub fn validateSteeringAgent(agent: SteeringAgent) !void {
     }
 }
 
-const AiAgentRow = struct {
+pub const AiAgentRow = struct {
     entity: EntityId,
     // Cold
     gain_wander: f32,
@@ -78,6 +84,23 @@ const AiAgentRow = struct {
     active_behavior: AiBehavior,
     commitment_remaining: u16,
     last_score: f32,
+    // Think-set columns. Index sentinels are `no_component_row` until attach.
+    movement_row: u32 = no_component_row,
+    perception_row: u32 = no_component_row,
+    memory_row: u32 = no_component_row,
+    affect_row: u32 = no_component_row,
+    faction: Faction = .neutral,
+    has_faction: bool = false,
+    level: u16 = 0,
+    chunk_x: i32 = 0,
+    chunk_y: i32 = 0,
+    tier: SimulationTier = .cognition,
+    stagger_phase: u8 = 0,
+    always_active: bool = false,
+    previous_x: f32 = 0,
+    previous_y: f32 = 0,
+    velocity_x: f32 = 0,
+    velocity_y: f32 = 0,
 };
 
 const SteeringAgentRow = struct {
@@ -94,6 +117,8 @@ const SteeringAgentRow = struct {
 
 pub const AiAgentStore = struct {
     rows: std.MultiArrayList(AiAgentRow) = .{},
+    // Sorted image for the think-set order pass. Swapped with `rows` after the workers fill it.
+    order_image: std.MultiArrayList(AiAgentRow) = .{},
 
     pub fn len(self: *const AiAgentStore) usize {
         return self.rows.len;
@@ -177,6 +202,22 @@ pub const AiAgentStore = struct {
             .sticky_bonus = s.items(.sticky_bonus),
             .commitment_remaining = s.items(.commitment_remaining),
             .last_score = s.items(.last_score),
+            .movement_row = s.items(.movement_row),
+            .perception_row = s.items(.perception_row),
+            .memory_row = s.items(.memory_row),
+            .affect_row = s.items(.affect_row),
+            .faction = s.items(.faction),
+            .has_faction = s.items(.has_faction),
+            .level = s.items(.level),
+            .chunk_x = s.items(.chunk_x),
+            .chunk_y = s.items(.chunk_y),
+            .tier = s.items(.tier),
+            .stagger_phase = s.items(.stagger_phase),
+            .always_active = s.items(.always_active),
+            .previous_x = s.items(.previous_x),
+            .previous_y = s.items(.previous_y),
+            .velocity_x = s.items(.velocity_x),
+            .velocity_y = s.items(.velocity_y),
         };
     }
 
@@ -198,8 +239,84 @@ pub const AiAgentStore = struct {
     }
 
     pub fn deinit(self: *AiAgentStore, allocator: std.mem.Allocator) void {
+        self.order_image.deinit(allocator);
         self.rows.deinit(allocator);
         self.* = .{};
+    }
+
+    pub fn movementRowAt(self: *const AiAgentStore, index: usize) u32 {
+        return self.rows.slice().items(.movement_row)[index];
+    }
+
+    pub fn setMovementRow(self: *AiAgentStore, index: usize, movement_row: u32) void {
+        self.rows.slice().items(.movement_row)[index] = movement_row;
+    }
+
+    pub fn setPerceptionRow(self: *AiAgentStore, index: usize, perception_row: u32) void {
+        self.rows.slice().items(.perception_row)[index] = perception_row;
+    }
+
+    pub fn setMemoryRow(self: *AiAgentStore, index: usize, memory_row: u32) void {
+        self.rows.slice().items(.memory_row)[index] = memory_row;
+    }
+
+    pub fn setAffectRow(self: *AiAgentStore, index: usize, affect_row: u32) void {
+        self.rows.slice().items(.affect_row)[index] = affect_row;
+    }
+
+    pub fn setFactionColumn(self: *AiAgentStore, index: usize, faction: Faction) void {
+        const s = self.rows.slice();
+        s.items(.faction)[index] = faction;
+        s.items(.has_faction)[index] = true;
+    }
+
+    /// Copies the movement row's scope and motion onto the AI row. Cold personality stays.
+    pub fn writeMirroredScope(
+        self: *AiAgentStore,
+        index: usize,
+        level: u16,
+        chunk_x: i32,
+        chunk_y: i32,
+        tier: SimulationTier,
+        stagger_phase: u8,
+        always_active: bool,
+        previous_x: f32,
+        previous_y: f32,
+        velocity_x: f32,
+        velocity_y: f32,
+    ) void {
+        const s = self.rows.slice();
+        s.items(.level)[index] = level;
+        s.items(.chunk_x)[index] = chunk_x;
+        s.items(.chunk_y)[index] = chunk_y;
+        s.items(.tier)[index] = tier;
+        s.items(.stagger_phase)[index] = stagger_phase;
+        s.items(.always_active)[index] = always_active;
+        s.items(.previous_x)[index] = previous_x;
+        s.items(.previous_y)[index] = previous_y;
+        s.items(.velocity_x)[index] = velocity_x;
+        s.items(.velocity_y)[index] = velocity_y;
+    }
+
+    /// Grows `order_image` to at least `count` rows. Returns whether the capacity grew.
+    /// A failed ensure leaves the image as it was.
+    pub fn ensureOrderImage(self: *AiAgentStore, allocator: std.mem.Allocator, count: usize) !bool {
+        return types.ensureGeometricImage(AiAgentRow, &self.order_image, allocator, count);
+    }
+
+    /// `[start, end)` of `order_image` from `rows[perm[i]]`, one pass per column.
+    pub fn writeOrderImage(self: *AiAgentStore, start: usize, end: usize, perm: []const u32) void {
+        types.copyPermutedColumns(AiAgentRow, &self.order_image, &self.rows, start, end, perm, types.u32Index);
+    }
+
+    /// `[start, end)` of `rows` from the same indices of `order_image`.
+    pub fn copyOrderToRows(self: *AiAgentStore, start: usize, end: usize) void {
+        types.copyColumnRange(AiAgentRow, &self.rows, &self.order_image, start, end);
+    }
+
+    /// `rows[dest[j]] = rows[src[j]]` for pair index `j` in `[start, end)`.
+    pub fn scatterRows(self: *AiAgentStore, start: usize, end: usize, dest: anytype, src: anytype, comptime destAt: fn (@TypeOf(dest), usize) usize, comptime srcAt: fn (@TypeOf(src), usize) usize) void {
+        types.scatterColumns(AiAgentRow, &self.rows, start, end, dest, src, destAt, srcAt);
     }
 
     fn ensureCapacityForOne(self: *AiAgentStore, allocator: std.mem.Allocator) !void {
@@ -208,6 +325,7 @@ pub const AiAgentStore = struct {
 
     pub fn ensureCapacity(self: *AiAgentStore, allocator: std.mem.Allocator, capacity: usize) !void {
         try self.rows.ensureTotalCapacity(allocator, hotStoreCapacity(capacity));
+        try types.matchImageCapacity(AiAgentRow, &self.order_image, &self.rows, allocator);
     }
 };
 
@@ -367,6 +485,29 @@ test "validateAiAgent rejects out-of-range wander_amplitude and sticky_bonus" {
     try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .sticky_bonus = std.math.inf(f32) }));
     try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .commitment_max_steps = types.max_ai_commitment_max_steps + 1 }));
     try validateAiAgent(.{ .commitment_max_steps = types.max_ai_commitment_max_steps });
+}
+
+test "validateAiAgent bounds last_score, commitment_remaining, and sticky_bonus like the gains" {
+    try validateAiAgent(.{ .last_score = 0 });
+    try validateAiAgent(.{ .last_score = max_ai_gain });
+    try validateAiAgent(.{ .commitment_remaining = 0 });
+    try validateAiAgent(.{ .commitment_remaining = types.max_ai_commitment_max_steps });
+    try validateAiAgent(.{ .sticky_bonus = 0 });
+    try validateAiAgent(.{ .sticky_bonus = max_ai_gain });
+    try validateAiAgent(.{
+        .last_score = max_ai_gain,
+        .commitment_remaining = types.max_ai_commitment_max_steps,
+        .sticky_bonus = max_ai_gain,
+    });
+
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .last_score = -0.01 }));
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .last_score = max_ai_gain + 1.0 }));
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .last_score = std.math.inf(f32) }));
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .last_score = -std.math.inf(f32) }));
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .last_score = std.math.nan(f32) }));
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .last_score = std.math.floatMax(f32) }));
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .commitment_remaining = types.max_ai_commitment_max_steps + 1 }));
+    try std.testing.expectError(error.InvalidAiAgent, validateAiAgent(.{ .sticky_bonus = max_ai_gain + 1.0 }));
 }
 
 test "AiAgentStore.set retunes only cold personality fields, preserving hot arbitration state" {

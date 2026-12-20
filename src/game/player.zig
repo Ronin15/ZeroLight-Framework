@@ -37,6 +37,7 @@ pub const Player = struct {
             .velocity = .{},
             .speed = speed,
         });
+        try data.setCollisionResponse(entity, .{});
         try data.setFacing(entity, .{ .direction = .down });
         try data.setPrimitiveVisual(entity, playerVisual());
         try data.setAssetReference(entity, .{ .sprite = .grim_characters, .atlas_entry_id = 0 });
@@ -54,19 +55,23 @@ pub const Player = struct {
         input: *const InputState,
     ) !void {
         const body = data.movementBodyPtr(self.entity) orelse return error.MissingPlayerMovementBody;
-        const facing = data.facingPtr(self.entity) orelse return error.MissingPlayerFacing;
+        const facing = data.facingConst(self.entity) orelse return error.MissingPlayerFacing;
 
         const direction = input.movementVector();
         body.velocity_x.* = direction.x * body.speed.*;
         body.velocity_y.* = direction.y * body.speed.*;
-        if (direction.x < 0) {
-            facing.* = .left;
-        } else if (direction.x > 0) {
-            facing.* = .right;
-        } else if (direction.y < 0) {
-            facing.* = .up;
-        } else if (direction.y > 0) {
-            facing.* = .down;
+        const turned: ?Facing = if (direction.x < 0)
+            .left
+        else if (direction.x > 0)
+            .right
+        else if (direction.y < 0)
+            .up
+        else if (direction.y > 0)
+            .down
+        else
+            null;
+        if (turned) |next| {
+            if (next != facing.direction) try data.setFacing(self.entity, .{ .direction = next });
         }
     }
 
@@ -141,11 +146,10 @@ test "player movement clamps to state bounds" {
     input.setHeld(.move_up, true);
 
     try player.applyInput(&data, &input);
-    var movement_slice = data.movementBodySlice();
     var threads = try @import("../app/thread_system.zig").ThreadSystem.init(std.testing.allocator, std.testing.io, .{ .max_worker_threads = 0 });
     defer threads.deinit();
     var movement_system = movement.MovementSystem.init();
-    _ = movement_system.update(&movement_slice, &threads, 1.0, .{});
+    _ = try movement_system.update(&data, &threads, 1.0, .{});
     try player.clampToBounds(&data, 800, 450);
 
     const body = data.movementBodyConst(player.entity).?;
@@ -185,6 +189,23 @@ test "player facing updates from movement and remains while idle" {
 
     try player.applyInput(&data, &InputState{});
     try std.testing.expectEqual(Facing.up, data.facingConst(player.entity).?.direction);
+}
+
+test "player facing updates the drawable run direction from held movement" {
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const player = try Player.spawn(&data);
+
+    var input = InputState{};
+    input.setHeld(.move_up, true);
+    try player.applyInput(&data, &input);
+
+    // Spawn mirrors `.down`. A facing-store write that skips `setFacing` leaves this `.down`.
+    const run_index = data.movement_bodies.drawableRunIndex(0, 0, 0).?;
+    try std.testing.expectEqual(Facing.up, data.movement_bodies.drawableRunSlice(run_index).direction[0]);
+
+    try player.applyInput(&data, &InputState{});
+    try std.testing.expectEqual(Facing.up, data.movement_bodies.drawableRunSlice(run_index).direction[0]);
 }
 
 test "player facing marker remains in actor render depth band" {

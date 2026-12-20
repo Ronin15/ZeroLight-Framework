@@ -2,17 +2,16 @@
 // All rights reserved.
 // Licensed under the MIT License - see LICENSE file for details
 
-//! Deferred structural-command pipeline: capacity preflight (projects the
-//! command stream against current liveness/masks without touching real slots
-//! or dense stores), then command-order commit through DataSystem's already-
-//! pub accessor methods. Mirrors pathfinding/solve.zig's relationship to
-//! system.zig: these are free functions that borrow *DataSystem explicitly
-//! rather than living as DataSystem methods, keeping the wiring flat.
+//! Deferred structural-command pipeline: capacity preflight, then command-order
+//! commit through DataSystem's accessor methods. Preflight reads the free-list
+//! prefix this batch pops; the only slot write is that unlink on the
+//! OutOfMemory return, before commit.
 
 const std = @import("std");
 const math = @import("../../core/math.zig");
 const types = @import("types.zig");
 const EntityId = types.EntityId;
+const retiredSlotGeneration = types.retiredSlotGeneration;
 const Component = types.Component;
 const ComponentMask = types.ComponentMask;
 const componentMask = types.componentMask;
@@ -31,7 +30,7 @@ const validateAiPerception = @import("perception.zig").validateAiPerception;
 const validateAiMemory = @import("memory.zig").validateAiMemory;
 const validateAiAffect = @import("affect.zig").validateAiAffect;
 // Destructible payloads are scalar bools + u8 — no fallible validation beyond
-// StructuralCommand payload shape (see validateStructuralCommands else branch).
+// StructuralCommand payload shape.
 
 pub const NullStructuralChangeSink = struct {
     fn record(_: *NullStructuralChangeSink, _: StructuralChange) void {}
@@ -41,7 +40,7 @@ pub const NullStructuralCommitPreparer = struct {
     fn prepare(_: *NullStructuralCommitPreparer, _: usize) !void {}
 };
 
-const StructuralCapacityNeeds = struct {
+pub const StructuralCapacityNeeds = struct {
     // Preflight reserves every storage target before the commit loop. That
     // keeps structural commits all-or-fail before DataSystem mutates.
     slots: usize,
@@ -191,7 +190,7 @@ fn addCapacity(value: usize, amount: usize) !usize {
     return std.math.add(usize, value, amount);
 }
 
-const StructuralCommitPlan = struct {
+pub const StructuralCommitPlan = struct {
     // `structural_event_count` lets callers reserve their change sink before
     // mutation so event publishing cannot fail halfway through commit.
     command_count: usize,
@@ -199,20 +198,72 @@ const StructuralCommitPlan = struct {
     structural_event_count: usize,
 };
 
+/// One budgeted commit's applied prefix. `deferred_applied` is the head of the
+/// deferred slice; `fresh_applied` is the head of the fresh slice. The tail of
+/// either slice is not part of this commit.
+pub const StructuralPrefix = struct {
+    plan: StructuralCommitPlan,
+    deferred_applied: usize = 0,
+    fresh_applied: usize = 0,
+    stagger_arrivals: usize = 0,
+    /// Slots this commit may append: 3 per destroy and per tier command, 5 per
+    /// movement create, 2 per other command.
+    allow_records: usize = 0,
+};
+
 const ProjectedEntityState = struct {
-    // Scratch copy of just the liveness and component membership needed for
-    // preflight. Dense row indices are irrelevant until the real commit pass.
+    // Liveness, mask, and the drawable cursor. Dense row indices stay off this copy.
     alive: bool,
     component_mask: ComponentMask,
+    scope_level: u16,
+    chunk_x: i32,
+    chunk_y: i32,
+    linked: bool,
+    // Set when this cursor reserved neighbor slots. An adjacent level sync spends that slot.
+    neighbor_reserved: bool = false,
+    // Neighbor levels this cursor still holds, at its chunk. A planned sync clears a hold
+    // `releaseStaleNeighbors` would drop before a later sync reads it.
+    hold_below: ?u16 = null,
+    hold_above: ?u16 = null,
+    world_level: u16,
 
     fn init(data: *const DataSystem, entity: EntityId) ProjectedEntityState {
         // resolveSlotConst is private to system.zig; isAlive+componentMaskFor are
         // the equivalent already-pub accessors (same result, one extra lookup,
         // off the movement/collision hot path).
-        if (!data.isAlive(entity)) return .{ .alive = false, .component_mask = 0 };
+        if (!data.isAlive(entity)) return .{
+            .alive = false,
+            .component_mask = 0,
+            .scope_level = 0,
+            .chunk_x = 0,
+            .chunk_y = 0,
+            .linked = false,
+            .world_level = 0,
+        };
+        const world_level = data.worldLevelConst(entity) orelse 0;
+        const movement = data.movementBodyDenseIndex(entity) orelse return .{
+            .alive = true,
+            .component_mask = data.componentMaskFor(entity),
+            .scope_level = 0,
+            .chunk_x = 0,
+            .chunk_y = 0,
+            .linked = false,
+            .world_level = world_level,
+        };
+        const metadata = data.movement_bodies.scopeMetadataAt(movement);
+        const level = metadata.level orelse 0;
+        const linked = data.movementBodySliceConst().has_primitive_visual[movement];
+        const holds = if (linked) projectedNeighborHolds(data, movement, level, metadata.chunk.x, metadata.chunk.y) else ProjectedNeighborHolds{};
         return .{
             .alive = true,
             .component_mask = data.componentMaskFor(entity),
+            .scope_level = level,
+            .chunk_x = metadata.chunk.x,
+            .chunk_y = metadata.chunk.y,
+            .linked = linked,
+            .hold_below = holds.below,
+            .hold_above = holds.above,
+            .world_level = world_level,
         };
     }
 
@@ -230,11 +281,28 @@ const ProjectedEntityState = struct {
     }
 };
 
-/// Reusable scratch for prepared structural commits. Simulation pipelines keep
-/// this around to avoid per-step hash-map allocation churn.
+const DrawablePlanKey = struct {
+    level: u16,
+    chunk_x: i32,
+    chunk_y: i32,
+};
+
+const DrawablePlanEntry = struct {
+    added: u32 = 0,
+    // Neighbor slots included in `added`. A link consume does not spend these.
+    spare: u32 = 0,
+    consumed: u32 = 0,
+    applied: bool = false,
+    created: bool = false,
+};
+
+/// Prepared-commit scratch. Pipelines keep the struct. A non-zero map is
+/// released so a later step does not walk retained slots.
 pub const StructuralPlanScratch = struct {
     allocator: std.mem.Allocator,
     projected_entities: std.AutoHashMapUnmanaged(u64, ProjectedEntityState) = .{},
+    drawable_plan: std.AutoHashMapUnmanaged(DrawablePlanKey, DrawablePlanEntry) = .{},
+    reuse_generations: std.ArrayList(u32) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) StructuralPlanScratch {
         return .{ .allocator = allocator };
@@ -242,11 +310,37 @@ pub const StructuralPlanScratch = struct {
 
     pub fn deinit(self: *StructuralPlanScratch) void {
         self.projected_entities.deinit(self.allocator);
+        self.drawable_plan.deinit(self.allocator);
+        self.reuse_generations.deinit(self.allocator);
+        self.projected_entities = .{};
+        self.drawable_plan = .{};
+        self.reuse_generations = .empty;
+    }
+
+    /// A zero count does not walk retained slots. A non-zero count releases the map.
+    /// The generation stack drops its length and keeps its capacity.
+    pub fn clearRetainingCapacity(self: *StructuralPlanScratch) void {
+        self.clearProjected();
+        self.clearDrawable();
+        self.reuse_generations.clearRetainingCapacity();
+    }
+
+    fn clearProjected(self: *StructuralPlanScratch) void {
+        if (self.projected_entities.count() == 0) return;
+        self.projected_entities.deinit(self.allocator);
         self.projected_entities = .{};
     }
 
-    pub fn clearRetainingCapacity(self: *StructuralPlanScratch) void {
-        self.projected_entities.clearRetainingCapacity();
+    fn clearDrawable(self: *StructuralPlanScratch) void {
+        if (self.drawable_plan.count() == 0) return;
+        self.drawable_plan.deinit(self.allocator);
+        self.drawable_plan = .{};
+    }
+
+    fn drawableEntry(self: *StructuralPlanScratch, key: DrawablePlanKey) !*DrawablePlanEntry {
+        const result = try self.drawable_plan.getOrPut(self.allocator, key);
+        if (!result.found_existing) result.value_ptr.* = .{};
+        return result.value_ptr;
     }
 
     fn projectedState(
@@ -315,18 +409,41 @@ pub fn applyStructuralCommandsPrepared(
     preparer: anytype,
     change_sink: anytype,
 ) !StructuralCommitStats {
-    // Prepared commits split allocation/preparation from mutation so callers
-    // can reuse scratch and reserve their own event buffers ahead of time.
-    const plan = try preflightStructuralCommands(self, commands, scratch);
-    try preparer.prepare(plan.structural_event_count);
-    // No allocations or event-capacity failures should occur after this
-    // point; the commit loop can mutate DataSystem in command order.
-    return try commitStructuralCommands(self, commands, change_sink);
+    // One slice, no share cut, no deferred deque.
+    const prefix = try projectStructuralPrefix(self, &.{}, commands, scratch, null);
+    return commitStructuralPrefix(self, &.{}, commands[0..prefix.fresh_applied], prefix, scratch, preparer, change_sink);
 }
 
-/// File-private: only `applyStructuralCommandsPrepared` (and its unprepared
-/// wrappers) may commit. Callers must go through preflight/prepared entry points
-/// so capacity is reserved before mutation.
+pub fn commitStructuralPrefix(
+    self: *DataSystem,
+    deferred_applied: []const StructuralCommand,
+    fresh_applied: []const StructuralCommand,
+    prefix: StructuralPrefix,
+    scratch: *StructuralPlanScratch,
+    preparer: anytype,
+    change_sink: anytype,
+) !StructuralCommitStats {
+    var open = true;
+    errdefer if (open) {
+        abortAppliedDrawablePlan(self, scratch);
+        scratch.clearRetainingCapacity();
+    };
+    try finishStructuralPrefix(self, scratch, prefix);
+    try preparer.prepare(prefix.plan.structural_event_count);
+    open = false;
+    // No allocations or event-capacity failures should occur after this
+    // point; the commit loop can mutate DataSystem in command order.
+    scratch.clearRetainingCapacity();
+    var stats = try commitStructuralCommands(self, deferred_applied, change_sink);
+    const fresh_stats = try commitStructuralCommands(self, fresh_applied, change_sink);
+    stats.created += fresh_stats.created;
+    stats.destroyed += fresh_stats.destroyed;
+    stats.components_set += fresh_stats.components_set;
+    stats.stale_skipped += fresh_stats.stale_skipped;
+    return stats;
+}
+
+/// File-private: commits one applied slice. Capacity is reserved before this runs.
 fn commitStructuralCommands(
     self: *DataSystem,
     commands: []const StructuralCommand,
@@ -368,9 +485,11 @@ fn commitStructuralCommands(
                     continue;
                 }
                 const was_static_navigation_obstacle = self.isStaticNavigationObstacle(set.entity);
-                try self.setMovementBody(set.entity, set.body);
+                const inserting_body = self.movementBodyDenseIndex(set.entity) == null;
+                try self.setMovementBodyReserved(set.entity, set.body);
                 stats.components_set += 1;
                 recordComponentChange(self, change_sink, set.entity, .movement_body, was_static_navigation_obstacle);
+                if (inserting_body) try self.commitReservedStaggerPhase(set.entity);
             },
             .set_facing => |set| {
                 if (!self.isAlive(set.entity)) {
@@ -388,7 +507,7 @@ fn commitStructuralCommands(
                     continue;
                 }
                 const was_static_navigation_obstacle = self.isStaticNavigationObstacle(set.entity);
-                try self.setPrimitiveVisual(set.entity, set.visual);
+                try self.setPrimitiveVisualReserved(set.entity, set.visual);
                 stats.components_set += 1;
                 recordComponentChange(self, change_sink, set.entity, .primitive_visual, was_static_navigation_obstacle);
             },
@@ -428,9 +547,11 @@ fn commitStructuralCommands(
                     continue;
                 }
                 const was_static_navigation_obstacle = self.isStaticNavigationObstacle(set.entity);
+                const adding_ai = !self.hasComponents(set.entity, componentMask(.ai_agent));
                 try self.setAiAgent(set.entity, set.agent);
                 stats.components_set += 1;
                 recordComponentChange(self, change_sink, set.entity, .ai_agent, was_static_navigation_obstacle);
+                if (adding_ai) try self.commitReservedStaggerPhase(set.entity);
             },
             .set_steering_agent => |set| {
                 if (!self.isAlive(set.entity)) {
@@ -448,7 +569,7 @@ fn commitStructuralCommands(
                     continue;
                 }
                 const was_static_navigation_obstacle = self.isStaticNavigationObstacle(set.entity);
-                try self.setWorldLevel(set.entity, set.level);
+                try self.setWorldLevelReserved(set.entity, set.level);
                 stats.components_set += 1;
                 recordComponentChange(self, change_sink, set.entity, .world_level, was_static_navigation_obstacle);
             },
@@ -518,73 +639,422 @@ fn commitStructuralCommands(
     return stats;
 }
 
+fn consumeFreeGeneration(
+    self: *DataSystem,
+    scratch: *StructuralPlanScratch,
+    cursor: *?u32,
+    cursor_previous: *?u32,
+) error{OutOfMemory}!void {
+    if (scratch.reuse_generations.pop()) |generation| {
+        if (generation == std.math.maxInt(u32)) return error.OutOfMemory;
+        return;
+    }
+    const index = cursor.* orelse return;
+    const slot = &self.slots.items[@intCast(index)];
+    const generation = slot.generation;
+    const next = slot.next_free;
+    if (generation == std.math.maxInt(u32)) {
+        self.unlinkFreeSlot(index, cursor_previous.*);
+        return error.OutOfMemory;
+    }
+    cursor_previous.* = index;
+    cursor.* = next;
+}
+
+fn projectedAlive(scratch: *const StructuralPlanScratch, data: *const DataSystem, entity: EntityId) bool {
+    if (scratch.projected_entities.get(structuralEntityKey(entity))) |state| return state.alive;
+    return data.isAlive(entity);
+}
+
+fn structuralEventDelta(scratch: *const StructuralPlanScratch, data: *const DataSystem, command: StructuralCommand) usize {
+    return switch (command) {
+        .create_entity => |template| 1 + templateComponentCount(template),
+        .set_simulation_tier => 0,
+        .destroy_entity => |entity| if (projectedAlive(scratch, data, entity)) 1 else 0,
+        .set_movement_body => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_facing => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_primitive_visual => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_asset_reference => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_collision_bounds => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_collision_response => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_ai_agent => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_steering_agent => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_world_level => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_faction => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_ai_perception => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_ai_memory => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_ai_affect => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+        .set_destructible => |set| if (projectedAlive(scratch, data, set.entity)) 1 else 0,
+    };
+}
+
+/// Walks `deferred` then `fresh`. `share` null takes both. A set share stops
+/// before the command whose event delta would exceed it; that command and the
+/// tail are not validated or projected. Does not reserve stores or apply the
+/// drawable plan.
+pub fn projectStructuralPrefix(
+    self: *DataSystem,
+    deferred: []const StructuralCommand,
+    fresh: []const StructuralCommand,
+    scratch: *StructuralPlanScratch,
+    share: ?usize,
+) !StructuralPrefix {
+    scratch.clearProjected();
+    scratch.clearDrawable();
+    defer scratch.clearProjected();
+    errdefer scratch.clearDrawable();
+    if (deferred.len == 0 and fresh.len == 0) {
+        return .{
+            .plan = .{
+                .command_count = 0,
+                .capacity_needs = StructuralCapacityNeeds.init(self),
+                .structural_event_count = 0,
+            },
+        };
+    }
+    scratch.clearRetainingCapacity();
+
+    var projection = StructuralCapacityProjection.init(self);
+    var structural_event_count: usize = 0;
+    var stagger_arrivals: usize = 0;
+    var deferred_applied: usize = 0;
+    var fresh_applied: usize = 0;
+    var allow_records: usize = 0;
+    var free_cursor: ?u32 = self.first_free_slot;
+    var free_previous: ?u32 = null;
+
+    const slices = [2][]const StructuralCommand{ deferred, fresh };
+    commands: for (slices, 0..) |slice, slice_index| {
+        for (slice, 0..) |command, index| {
+            const summed = try addCapacity(structural_event_count, structuralEventDelta(scratch, self, command));
+            if (share) |limit| {
+                if (summed > limit) break :commands;
+            }
+            structural_event_count = summed;
+            _ = try validateStructuralCommands(&.{command});
+            try projectAcceptedCommand(self, scratch, &projection, &free_cursor, &free_previous, &stagger_arrivals, command);
+            allow_records = try addCapacity(allow_records, collisionAllowRecords(command));
+            if (slice_index == 0) {
+                deferred_applied = index + 1;
+            } else {
+                fresh_applied = index + 1;
+            }
+        }
+    }
+
+    return .{
+        .plan = .{
+            .command_count = deferred_applied + fresh_applied,
+            .capacity_needs = projection.required,
+            .structural_event_count = structural_event_count,
+        },
+        .deferred_applied = deferred_applied,
+        .fresh_applied = fresh_applied,
+        .stagger_arrivals = stagger_arrivals,
+        .allow_records = allow_records,
+    };
+}
+
+fn collisionAllowRecords(command: StructuralCommand) usize {
+    return switch (command) {
+        .destroy_entity => 3,
+        .set_simulation_tier => 3,
+        .create_entity => |template| if (template.movement_body != null) 5 else 2,
+        else => 2,
+    };
+}
+
+fn projectAcceptedCommand(
+    self: *DataSystem,
+    scratch: *StructuralPlanScratch,
+    projection: *StructuralCapacityProjection,
+    free_cursor: *?u32,
+    free_previous: *?u32,
+    stagger_arrivals: *usize,
+    command: StructuralCommand,
+) !void {
+    switch (command) {
+        .create_entity => |template| {
+            try consumeFreeGeneration(self, scratch, free_cursor, free_previous);
+            try projection.createSlot();
+            try projection.addTemplate(template);
+            if (template.movement_body != null and template.ai_agent != null) stagger_arrivals.* += 1;
+            try planTemplateDrawable(self, scratch, template);
+        },
+        .destroy_entity => |entity| {
+            const state = try scratch.projectedState(self, entity);
+            if (state.alive) {
+                if (scratch.reuse_generations.items.len == scratch.reuse_generations.capacity) {
+                    try scratch.reuse_generations.ensureTotalCapacity(scratch.allocator, scratch.reuse_generations.items.len + 1);
+                }
+                scratch.reuse_generations.appendAssumeCapacity(retiredSlotGeneration(self.slots.items[@intCast(entity.index)].generation));
+                try projection.destroySlot();
+                removeProjectedComponents(state.component_mask, projection);
+                state.destroy();
+            }
+        },
+        .set_movement_body => |set| {
+            const state = try scratch.projectedState(self, set.entity);
+            const inserting = state.alive and !state.hasComponent(.movement_body);
+            const inserts_ai_arrival = inserting and state.hasComponent(.ai_agent);
+            try preflightSetComponent(self, set.entity, .movement_body, scratch, projection);
+            if (inserts_ai_arrival) stagger_arrivals.* += 1;
+            try planMovementDrawable(self, scratch, set.entity, inserting);
+        },
+        .set_facing => |set| try preflightSetComponent(self, set.entity, .facing, scratch, projection),
+        .set_primitive_visual => |set| {
+            try preflightSetComponent(self, set.entity, .primitive_visual, scratch, projection);
+            const state = try scratch.projectedState(self, set.entity);
+            if (state.alive and state.hasComponent(.movement_body) and !state.linked) try cursorPlace(self, scratch, state);
+        },
+        .set_asset_reference => |set| try preflightSetComponent(self, set.entity, .asset_reference, scratch, projection),
+        .set_collision_bounds => |set| try preflightSetComponent(self, set.entity, .collision_bounds, scratch, projection),
+        .set_collision_response => |set| try preflightSetComponent(self, set.entity, .collision_response, scratch, projection),
+        .set_ai_agent => |set| {
+            const state = try scratch.projectedState(self, set.entity);
+            const adds_ai_arrival = state.alive and state.hasComponent(.movement_body) and !state.hasComponent(.ai_agent);
+            try preflightSetComponent(self, set.entity, .ai_agent, scratch, projection);
+            if (adds_ai_arrival) stagger_arrivals.* += 1;
+        },
+        .set_steering_agent => |set| try preflightSetComponent(self, set.entity, .steering_agent, scratch, projection),
+        .set_world_level => |set| {
+            const state = try scratch.projectedState(self, set.entity);
+            if (state.alive) state.world_level = set.level;
+            try preflightSetComponent(self, set.entity, .world_level, scratch, projection);
+            const live = try scratch.projectedState(self, set.entity);
+            if (live.alive and live.hasComponent(.movement_body)) try cursorSync(self, scratch, live, set.level, set.entity);
+        },
+        .set_faction => |set| try preflightSetComponent(self, set.entity, .faction, scratch, projection),
+        .set_ai_perception => |set| try preflightSetComponent(self, set.entity, .ai_perception, scratch, projection),
+        .set_ai_memory => |set| try preflightSetComponent(self, set.entity, .ai_memory, scratch, projection),
+        .set_ai_affect => |set| try preflightSetComponent(self, set.entity, .ai_affect, scratch, projection),
+        .set_destructible => |set| try preflightSetComponent(self, set.entity, .destructible, scratch, projection),
+        .set_simulation_tier => {},
+    }
+}
+
 pub fn preflightStructuralCommands(
     self: *DataSystem,
     commands: []const StructuralCommand,
     scratch: *StructuralPlanScratch,
 ) !StructuralCommitPlan {
-    try validateStructuralCommands(commands);
-    scratch.clearRetainingCapacity();
-    if (commands.len == 0) {
-        return .{
-            .command_count = 0,
-            .capacity_needs = StructuralCapacityNeeds.init(self),
-            .structural_event_count = 0,
-        };
-    }
-    try scratch.projected_entities.ensureTotalCapacity(scratch.allocator, @intCast(commands.len));
-
-    var projection = StructuralCapacityProjection.init(self);
-    var structural_event_count: usize = 0;
-
-    // Preflight simulates the command stream against projected liveness and
-    // masks so capacity and event reservations match what commit will do.
-    for (commands) |command| {
-        switch (command) {
-            .create_entity => |template| {
-                try projection.createSlot();
-                try projection.addTemplate(template);
-                structural_event_count = try addCapacity(structural_event_count, 1 + templateComponentCount(template));
-            },
-            .destroy_entity => |entity| {
-                const state = try scratch.projectedState(self, entity);
-                if (state.alive) {
-                    structural_event_count = try addCapacity(structural_event_count, 1);
-                    try projection.destroySlot();
-                    removeProjectedComponents(state.component_mask, &projection);
-                    state.destroy();
-                }
-            },
-            .set_movement_body => |set| try preflightSetComponent(self, set.entity, .movement_body, scratch, &projection, &structural_event_count),
-            .set_facing => |set| try preflightSetComponent(self, set.entity, .facing, scratch, &projection, &structural_event_count),
-            .set_primitive_visual => |set| try preflightSetComponent(self, set.entity, .primitive_visual, scratch, &projection, &structural_event_count),
-            .set_asset_reference => |set| try preflightSetComponent(self, set.entity, .asset_reference, scratch, &projection, &structural_event_count),
-            .set_collision_bounds => |set| try preflightSetComponent(self, set.entity, .collision_bounds, scratch, &projection, &structural_event_count),
-            .set_collision_response => |set| try preflightSetComponent(self, set.entity, .collision_response, scratch, &projection, &structural_event_count),
-            .set_ai_agent => |set| try preflightSetComponent(self, set.entity, .ai_agent, scratch, &projection, &structural_event_count),
-            .set_steering_agent => |set| try preflightSetComponent(self, set.entity, .steering_agent, scratch, &projection, &structural_event_count),
-            .set_world_level => |set| try preflightSetComponent(self, set.entity, .world_level, scratch, &projection, &structural_event_count),
-            .set_faction => |set| try preflightSetComponent(self, set.entity, .faction, scratch, &projection, &structural_event_count),
-            .set_ai_perception => |set| try preflightSetComponent(self, set.entity, .ai_perception, scratch, &projection, &structural_event_count),
-            .set_ai_memory => |set| try preflightSetComponent(self, set.entity, .ai_memory, scratch, &projection, &structural_event_count),
-            .set_ai_affect => |set| try preflightSetComponent(self, set.entity, .ai_affect, scratch, &projection, &structural_event_count),
-            .set_destructible => |set| try preflightSetComponent(self, set.entity, .destructible, scratch, &projection, &structural_event_count),
-            .set_simulation_tier => {},
-        }
-    }
-
-    try projection.required.validateLimits();
-    // Each command records at most two allow ids (a removal and its landed tail,
-    // or a create's errdefer removal). Tier changes record one. Commit then appends
-    // without allocating.
-    try self.collision_allow_records.ensureTotalCapacity(self.allocator, self.collision_allow_records.items.len + commands.len * 2);
-    const plan = StructuralCommitPlan{
-        .command_count = commands.len,
-        .capacity_needs = projection.required,
-        .structural_event_count = structural_event_count,
+    const prefix = try projectStructuralPrefix(self, &.{}, commands, scratch, null);
+    if (prefix.plan.command_count == 0) return prefix.plan;
+    var open = true;
+    errdefer if (open) {
+        abortAppliedDrawablePlan(self, scratch);
+        scratch.clearRetainingCapacity();
     };
-    try reserveStructuralPlanCapacity(self, plan);
-    return plan;
+    try finishStructuralPrefix(self, scratch, prefix);
+    open = false;
+    return prefix.plan;
+}
+
+fn finishStructuralPrefix(self: *DataSystem, scratch: *StructuralPlanScratch, prefix: StructuralPrefix) !void {
+    if (prefix.plan.command_count == 0) return;
+    try prefix.plan.capacity_needs.validateLimits();
+    // 3 per destroy and per tier command, 5 per movement create, 2 per other command.
+    try self.collision_allow_records.ensureTotalCapacity(self.allocator, self.collision_allow_records.items.len + prefix.allow_records);
+    try reserveStructuralPlanCapacity(self, prefix.plan);
+    // Upper bound: one new arrival key and one level origin per AI arrival this commit
+    // settles. The commit puts into that capacity. Without a grid the commit does not insert.
+    if (prefix.stagger_arrivals != 0 and self.movement_bodies.cells_x != 0 and self.movement_bodies.cells_y != 0) {
+        try self.movement_bodies.ensureStaggerMapCapacity(self.allocator, prefix.stagger_arrivals);
+    }
+    try applyDrawablePlan(self, scratch);
+}
+
+fn planTemplateDrawable(self: *DataSystem, scratch: *StructuralPlanScratch, template: EntityTemplate) !void {
+    // Movement, then the visual place, then the world-level sync: `applyTemplateComponents` order.
+    var cursor = ProjectedEntityState{
+        .alive = true,
+        .component_mask = 0,
+        .scope_level = 0,
+        .chunk_x = 0,
+        .chunk_y = 0,
+        .linked = false,
+        .world_level = 0,
+    };
+    if (template.movement_body != null) {
+        cursor.scope_level = 0;
+        cursor.chunk_x = 0;
+        cursor.chunk_y = 0;
+        cursor.linked = false;
+        cursor.addComponent(.movement_body);
+    }
+    if (template.primitive_visual != null and cursor.hasComponent(.movement_body)) try cursorPlace(self, scratch, &cursor);
+    if (template.world_level) |level| {
+        cursor.world_level = level;
+        if (cursor.hasComponent(.movement_body)) try cursorSync(self, scratch, &cursor, level, null);
+    }
+}
+
+fn planMovementDrawable(self: *DataSystem, scratch: *StructuralPlanScratch, entity: EntityId, inserting: bool) !void {
+    const state = try scratch.projectedState(self, entity);
+    if (!state.alive) return;
+    if (inserting) {
+        state.scope_level = 0;
+        state.chunk_x = 0;
+        state.chunk_y = 0;
+        state.linked = false;
+        if (state.hasComponent(.primitive_visual)) try cursorPlace(self, scratch, state);
+        if (state.hasComponent(.world_level)) try cursorSync(self, scratch, state, state.world_level, entity);
+        return;
+    }
+    if (state.hasComponent(.world_level)) try cursorSync(self, scratch, state, state.world_level, entity);
+}
+
+fn cursorPlace(self: *DataSystem, scratch: *StructuralPlanScratch, cursor: *ProjectedEntityState) !void {
+    // Reserve the link slot, then spend it, so a standing spare on this key remains.
+    const key: DrawablePlanKey = .{
+        .level = cursor.scope_level,
+        .chunk_x = cursor.chunk_x,
+        .chunk_y = cursor.chunk_y,
+    };
+    try planEnsure(self, scratch, key);
+    try planConsume(self, scratch, key);
+    if (cursor.scope_level > 0) {
+        try planEnsureNeighbor(self, scratch, .{
+            .level = cursor.scope_level - 1,
+            .chunk_x = cursor.chunk_x,
+            .chunk_y = cursor.chunk_y,
+        });
+    }
+    if (cursor.scope_level != std.math.maxInt(u16)) {
+        try planEnsureNeighbor(self, scratch, .{
+            .level = cursor.scope_level + 1,
+            .chunk_x = cursor.chunk_x,
+            .chunk_y = cursor.chunk_y,
+        });
+    }
+    cursor.linked = true;
+    cursor.neighbor_reserved = true;
+}
+
+fn cursorSync(self: *DataSystem, scratch: *StructuralPlanScratch, cursor: *ProjectedEntityState, level: u16, owner: ?EntityId) !void {
+    if (!cursor.hasComponent(.movement_body) or cursor.scope_level == level) return;
+    if (cursor.linked) {
+        const key: DrawablePlanKey = .{
+            .level = level,
+            .chunk_x = cursor.chunk_x,
+            .chunk_y = cursor.chunk_y,
+        };
+        // Owns only while this cursor still holds the destination. The drop clears holds
+        // `releaseStaleNeighbors` would drop. An adjacent place spends its own spare.
+        const owns = owner != null and projectedHold(cursor, level);
+        const spent_spare = !owns and cursor.neighbor_reserved and levelsAdjacent(cursor.scope_level, level) and takePlanSpare(scratch, key);
+        if (!owns and !spent_spare) try planConsume(self, scratch, key);
+        dropStaleProjectedHolds(cursor, level);
+    }
+    cursor.neighbor_reserved = false;
+    cursor.scope_level = level;
+}
+
+const ProjectedNeighborHolds = struct {
+    below: ?u16 = null,
+    above: ?u16 = null,
+};
+
+fn projectedNeighborHolds(data: *const DataSystem, row: usize, level: u16, chunk_x: i32, chunk_y: i32) ProjectedNeighborHolds {
+    return .{
+        .below = if (level > 0 and data.movement_bodies.holdsNeighborReserve(row, level - 1, chunk_x, chunk_y)) level - 1 else null,
+        .above = if (level != std.math.maxInt(u16) and data.movement_bodies.holdsNeighborReserve(row, level + 1, chunk_x, chunk_y)) level + 1 else null,
+    };
+}
+
+fn projectedHold(cursor: *const ProjectedEntityState, level: u16) bool {
+    return cursor.hold_below == level or cursor.hold_above == level;
+}
+
+fn dropStaleProjectedHolds(cursor: *ProjectedEntityState, level: u16) void {
+    if (cursor.hold_below) |held| {
+        if (!projectedNeighborKept(level, held)) cursor.hold_below = null;
+    }
+    if (cursor.hold_above) |held| {
+        if (!projectedNeighborKept(level, held)) cursor.hold_above = null;
+    }
+}
+
+fn projectedNeighborKept(level: u16, held: u16) bool {
+    if (level > 0 and held == level - 1) return true;
+    if (level != std.math.maxInt(u16) and held == level + 1) return true;
+    return false;
+}
+
+fn levelsAdjacent(from_level: u16, to_level: u16) bool {
+    const wide_from: u32 = from_level;
+    const wide_to: u32 = to_level;
+    const delta = if (wide_from > wide_to) wide_from - wide_to else wide_to - wide_from;
+    return delta == 1;
+}
+
+fn planEnsure(self: *DataSystem, scratch: *StructuralPlanScratch, key: DrawablePlanKey) !void {
+    const entry = try scratch.drawableEntry(key);
+    const base = self.movement_bodies.drawableReservedExtra(key.level, key.chunk_x, key.chunk_y);
+    const summed = std.math.add(u32, base, entry.added) catch return error.OutOfMemory;
+    if (summed == std.math.maxInt(u32)) return error.OutOfMemory;
+    entry.added += 1;
+}
+
+fn planEnsureNeighbor(self: *DataSystem, scratch: *StructuralPlanScratch, key: DrawablePlanKey) !void {
+    try planEnsure(self, scratch, key);
+    scratch.drawable_plan.getPtr(key).?.spare += 1;
+}
+
+fn takePlanSpare(scratch: *StructuralPlanScratch, key: DrawablePlanKey) bool {
+    const entry = scratch.drawable_plan.getPtr(key) orelse return false;
+    if (entry.spare == 0) return false;
+    entry.spare -= 1;
+    entry.consumed += 1;
+    return true;
+}
+
+fn planConsume(self: *DataSystem, scratch: *StructuralPlanScratch, key: DrawablePlanKey) !void {
+    const pending_empty = blk: {
+        const entry = try scratch.drawableEntry(key);
+        // Owned neighbor slots are not link slots. Spares reserved in this plan are not either.
+        const pending = self.movement_bodies.drawablePendingExtra(key.level, key.chunk_x, key.chunk_y);
+        const link_added = entry.added - entry.spare;
+        const summed = std.math.add(u32, pending, link_added) catch return error.OutOfMemory;
+        std.debug.assert(summed >= entry.consumed);
+        break :blk summed == entry.consumed;
+    };
+    if (pending_empty) try planEnsure(self, scratch, key);
+    scratch.drawable_plan.getPtr(key).?.consumed += 1;
+}
+
+fn applyDrawablePlan(self: *DataSystem, scratch: *StructuralPlanScratch) !void {
+    var it = scratch.drawable_plan.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.added == 0) continue;
+        const created = self.movement_bodies.reserveDrawableSlots(
+            self.allocator,
+            entry.key_ptr.level,
+            entry.key_ptr.chunk_x,
+            entry.key_ptr.chunk_y,
+            entry.value_ptr.added,
+        ) catch |err| {
+            abortAppliedDrawablePlan(self, scratch);
+            return err;
+        };
+        entry.value_ptr.applied = true;
+        entry.value_ptr.created = created;
+    }
+}
+
+fn abortAppliedDrawablePlan(self: *DataSystem, scratch: *StructuralPlanScratch) void {
+    var it = scratch.drawable_plan.iterator();
+    while (it.next()) |entry| {
+        if (!entry.value_ptr.applied) continue;
+        self.movement_bodies.unreserveDrawableSlots(
+            entry.key_ptr.level,
+            entry.key_ptr.chunk_x,
+            entry.key_ptr.chunk_y,
+            entry.value_ptr.added,
+            entry.value_ptr.created,
+        );
+        entry.value_ptr.applied = false;
+    }
 }
 
 fn preflightSetComponent(
@@ -593,11 +1063,9 @@ fn preflightSetComponent(
     component: Component,
     scratch: *StructuralPlanScratch,
     projection: *StructuralCapacityProjection,
-    structural_event_count: *usize,
 ) !void {
     const state = try scratch.projectedState(self, entity);
     if (!state.alive) return;
-    structural_event_count.* = try addCapacity(structural_event_count.*, 1);
     if (!state.hasComponent(component)) {
         try projection.addComponent(component);
         state.addComponent(component);
@@ -620,11 +1088,56 @@ fn reserveStructuralPlanCapacity(self: *DataSystem, plan: StructuralCommitPlan) 
     try self.ai_memories.ensureCapacity(self.allocator, plan.capacity_needs.ai_memories);
     try self.ai_affects.ensureCapacity(self.allocator, plan.capacity_needs.ai_affects);
     try self.destructibles.ensureCapacity(self.allocator, plan.capacity_needs.destructibles);
+    try self.reserveThinkKeySlots(plan.capacity_needs.slots);
+    try self.think_key_dirty.ensureTotalCapacity(self.allocator, plan.capacity_needs.slots);
 }
 
-pub fn validateStructuralCommands(commands: []const StructuralCommand) !void {
+test "think key dirty note allocates nothing after the structural reserve" {
+    const allocator = std.testing.allocator;
+    var data = DataSystem.init(allocator);
+    defer data.deinit();
+    const id = try data.createEntity();
+    try data.setMovementBody(id, .{});
+    try data.setAiAgent(id, .{});
+    const slots = data.slots.items.len;
+    try reserveStructuralPlanCapacity(&data, .{
+        .command_count = 0,
+        .structural_event_count = 0,
+        .capacity_needs = .{
+            .slots = slots,
+            .movement_bodies = data.movement_bodies.len(),
+            .facings = 0,
+            .primitive_visuals = 0,
+            .asset_refs = 0,
+            .collision_bounds = 0,
+            .collision_responses = 0,
+            .ai_agents = data.ai_agents.len(),
+            .steering_agents = 0,
+            .world_levels = 0,
+            .factions = 0,
+            .ai_perceptions = 0,
+            .ai_memories = 0,
+            .ai_affects = 0,
+            .destructibles = 0,
+        },
+    });
+    data.think_key_dirty.clearRetainingCapacity();
+    data.bumpThinkKeyEpoch();
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    const saved = data.allocator;
+    data.allocator = failing.allocator();
+    defer data.allocator = saved;
+    try data.setSimulationTier(id, .locomotion);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    try std.testing.expectEqual(@as(usize, 1), data.think_key_dirty.items.len);
+    try std.testing.expect(data.think_key_dirty.items[0].eql(id));
+}
+
+pub fn validateStructuralCommands(commands: []const StructuralCommand) !usize {
     // Validate fallible payloads up front so the later command-order commit
     // does not partially mutate before rejecting bad component data.
+    // The count is commands that call projectedState.
+    var projecting: usize = 0;
     for (commands) |command| {
         switch (command) {
             .create_entity => |template| {
@@ -656,18 +1169,52 @@ pub fn validateStructuralCommands(commands: []const StructuralCommand) !void {
                     try validateAiAffect(ai_affect);
                 }
             },
-            .set_movement_body => |set| try validateMovementBody(set.body),
-            .set_primitive_visual => |set| try validatePrimitiveVisual(set.visual),
-            .set_collision_bounds => |set| try validateCollisionBounds(set.bounds),
-            .set_collision_response => |set| try validateCollisionResponse(set.response),
-            .set_ai_agent => |set| try validateAiAgent(set.agent),
-            .set_steering_agent => |set| try validateSteeringAgent(set.agent),
-            .set_ai_perception => |set| try validateAiPerception(set.perception),
-            .set_ai_memory => |set| try validateAiMemory(set.memory),
-            .set_ai_affect => |set| try validateAiAffect(set.affect),
-            else => {},
+            .destroy_entity => projecting += 1,
+            .set_movement_body => |set| {
+                try validateMovementBody(set.body);
+                projecting += 1;
+            },
+            .set_facing => projecting += 1,
+            .set_primitive_visual => |set| {
+                try validatePrimitiveVisual(set.visual);
+                projecting += 1;
+            },
+            .set_asset_reference => projecting += 1,
+            .set_collision_bounds => |set| {
+                try validateCollisionBounds(set.bounds);
+                projecting += 1;
+            },
+            .set_collision_response => |set| {
+                try validateCollisionResponse(set.response);
+                projecting += 1;
+            },
+            .set_ai_agent => |set| {
+                try validateAiAgent(set.agent);
+                projecting += 1;
+            },
+            .set_steering_agent => |set| {
+                try validateSteeringAgent(set.agent);
+                projecting += 1;
+            },
+            .set_world_level => projecting += 1,
+            .set_simulation_tier => {},
+            .set_faction => projecting += 1,
+            .set_ai_perception => |set| {
+                try validateAiPerception(set.perception);
+                projecting += 1;
+            },
+            .set_ai_memory => |set| {
+                try validateAiMemory(set.memory);
+                projecting += 1;
+            },
+            .set_ai_affect => |set| {
+                try validateAiAffect(set.affect);
+                projecting += 1;
+            },
+            .set_destructible => projecting += 1,
         }
     }
+    return projecting;
 }
 
 fn recordTemplateComponentChanges(self: *const DataSystem, change_sink: anytype, entity: EntityId, template: EntityTemplate) void {
@@ -708,7 +1255,7 @@ fn recordComponentChange(self: *const DataSystem, change_sink: anytype, entity: 
 fn applyTemplateComponents(self: *DataSystem, entity: EntityId, template: EntityTemplate) !usize {
     var components_set: usize = 0;
     if (template.movement_body) |body| {
-        try self.setMovementBody(entity, body);
+        try self.setMovementBodyReserved(entity, body);
         components_set += 1;
     }
     if (template.facing) |facing| {
@@ -716,7 +1263,7 @@ fn applyTemplateComponents(self: *DataSystem, entity: EntityId, template: Entity
         components_set += 1;
     }
     if (template.primitive_visual) |visual| {
-        try self.setPrimitiveVisual(entity, visual);
+        try self.setPrimitiveVisualReserved(entity, visual);
         components_set += 1;
     }
     if (template.asset_reference) |asset_ref| {
@@ -740,7 +1287,7 @@ fn applyTemplateComponents(self: *DataSystem, entity: EntityId, template: Entity
         components_set += 1;
     }
     if (template.world_level) |level| {
-        try self.setWorldLevel(entity, level);
+        try self.setWorldLevelReserved(entity, level);
         components_set += 1;
     }
     if (template.faction) |entity_faction| {
@@ -763,6 +1310,9 @@ fn applyTemplateComponents(self: *DataSystem, entity: EntityId, template: Entity
         try self.setDestructible(entity, destructible);
         components_set += 1;
     }
+    if (template.movement_body != null and template.ai_agent != null) {
+        try self.commitReservedStaggerPhase(entity);
+    }
     return components_set;
 }
 
@@ -778,4 +1328,87 @@ test "StructuralCapacityNeeds.validateLimits fails every store's count beyond u3
         @field(over, name) = @as(usize, std.math.maxInt(u32)) + 1;
         try std.testing.expectError(error.OutOfMemory, over.validateLimits());
     }
+}
+
+test "structural command preflight projection does not walk retained capacity" {
+    const SimulationTier = @import("../simulation_scope.zig").SimulationTier;
+
+    var data = DataSystem.init(std.testing.allocator);
+    defer data.deinit();
+    const first = try data.createEntity();
+    const second = try data.createEntity();
+
+    var scratch = StructuralPlanScratch.init(std.testing.allocator);
+    defer scratch.deinit();
+
+    // Slots a retained 2-entry map keeps. room + 1 does not fit in that map.
+    var retained = std.AutoHashMapUnmanaged(u64, u8){};
+    defer retained.deinit(std.testing.allocator);
+    try retained.ensureTotalCapacity(std.testing.allocator, 2);
+    const old_capacity = retained.capacity();
+    const room = retained.available;
+    try std.testing.expect(old_capacity > 0);
+    try std.testing.expect(room > 0);
+
+    const destroys = [_]StructuralCommand{
+        .{ .destroy_entity = first },
+        .{ .destroy_entity = second },
+    };
+    const projected = try preflightStructuralCommands(&data, &destroys, &scratch);
+    try std.testing.expectEqual(@as(usize, 2), projected.command_count);
+    try std.testing.expectEqual(@as(usize, 2), projected.structural_event_count);
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.count());
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.capacity());
+
+    const later = [_]StructuralCommand{
+        .{ .destroy_entity = first },
+    };
+    const again = try preflightStructuralCommands(&data, &later, &scratch);
+    try std.testing.expectEqual(@as(usize, 1), again.command_count);
+    try std.testing.expectEqual(@as(usize, 1), again.structural_event_count);
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.count());
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.capacity());
+    try std.testing.expect(scratch.projected_entities.capacity() != old_capacity);
+
+    const tier_count: usize = @as(usize, room) + 1;
+    var tier_commands: std.ArrayList(StructuralCommand) = .empty;
+    defer tier_commands.deinit(std.testing.allocator);
+    try tier_commands.ensureTotalCapacity(std.testing.allocator, tier_count);
+    for (0..tier_count) |_| {
+        tier_commands.appendAssumeCapacity(.{
+            .set_simulation_tier = .{ .entity = first, .tier = SimulationTier.dormant },
+        });
+    }
+    try data.collision_allow_records.ensureTotalCapacity(
+        std.testing.allocator,
+        data.collision_allow_records.items.len + tier_commands.items.len * 3,
+    );
+
+    scratch.projected_entities.available = 0;
+    const data_allocator = data.allocator;
+    const scratch_allocator = scratch.allocator;
+    scratch.reuse_generations.deinit(std.testing.allocator);
+    scratch.reuse_generations = .empty;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = 0,
+        .resize_fail_index = 0,
+    });
+    data.allocator = failing.allocator();
+    scratch.allocator = failing.allocator();
+    defer data.allocator = data_allocator;
+    defer scratch.allocator = scratch_allocator;
+
+    const empty = try preflightStructuralCommands(&data, &.{}, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), empty.command_count);
+    try std.testing.expectEqual(@as(usize, 0), empty.structural_event_count);
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.count());
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.capacity());
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.available);
+
+    const tier_only = try preflightStructuralCommands(&data, tier_commands.items, &scratch);
+    try std.testing.expectEqual(tier_count, tier_only.command_count);
+    try std.testing.expectEqual(@as(usize, 0), tier_only.structural_event_count);
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.count());
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.capacity());
+    try std.testing.expectEqual(@as(u32, 0), scratch.projected_entities.available);
 }

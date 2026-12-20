@@ -3,7 +3,7 @@
 The roadmap index and agent implementation contract. Work is organized as
 numbered **slices**: one complete, verifiable feature each, with a **Goal**,
 **Checklist**, and **Acceptance checks**. Technical rules live only in
-`.grok/rules/`; this file holds roadmap process, and slice files hold intent
+`.cursor/rules/`; this file holds roadmap process, and slice files hold intent
 and data (section shape below), never rules or designs.
 
 **Layout.** Each open slice or sub-slice is one file under
@@ -55,7 +55,7 @@ files it links. Do not load the whole roadmap.
   The rules and architecture.md win over code; code that disagrees with them
   is wrong. Code wins over a stale Current foundation. Module placement
   follows architecture.md § Source Layout.
-- Every slice follows the rules in `.grok/rules/`; a slice cites a rule file
+- Every slice follows the rules in `.cursor/rules/`; a slice cites a rule file
   and never restates or adds a rule. A slice that needs a new rule has a
   checklist item to add it to the owning rule file when it lands. The planned
   merged stage order is Table T4.
@@ -70,7 +70,7 @@ files it links. Do not load the whole roadmap.
   `stage_order` positions, and component tags follow Tables
   T1–T6 in the [VoidLight port track](roadmap/tracks/voidlight-port.md); a slice
   that changes one updates the table in the same change.
-- Validate per `.grok/rules/build-validation.md`; `zig build verify` passes
+- Validate per `.cursor/rules/build-validation.mdc`; `zig build verify` passes
   before a slice is complete.
 
 ## Agent Workflow: Implementing A Slice
@@ -82,9 +82,9 @@ files it links. Do not load the whole roadmap.
    architecture.md, the header's track file, and any doc the slice links; no
    other slice files unless linked.
 3. **Design plan right before implementation.** `zig-design-specialist`
-   writes the plan for each slice or landing whose design is open, against
-   the live code (`AGENTS.md` § Agent Pipeline). The plan goes to the
-   implementer, not into the slice.
+   writes the plan for each new slice item, and for a landing whose design
+   is open, against the live code (`AGENTS.md` § Agent Pipeline). The plan
+   goes to the implementer, not into the slice.
 4. **Implement only that slice's scope** in the owning `src/` modules.
 5. **Review before commit** (`AGENTS.md` § Agent Pipeline); fixes fold into
    the commit.
@@ -106,7 +106,7 @@ files it links. Do not load the whole roadmap.
 | --- | --- |
 | Header line | Roadmap index link · Depends on (linked slices) · Track |
 | **Goal** | What "done" means for this chunk |
-| **Current foundation** | What already exists; build on it unless it fails the cost model (`.grok/rules/engine-design.md`), then replace the failing part |
+| **Current foundation** | What already exists; build on it unless it fails the cost model (`.cursor/rules/engine-design.mdc`), then replace the failing part |
 | **Architecture notes** / **Problem** | Constraints and ownership boundaries, citing rule files; never an internal design |
 | **Checklist** | `[ ]` / `[x]` intent-level steps — check off as you land each |
 | **Acceptance checks** | `[ ]` / `[x]` verification gates — all required before complete |
@@ -202,19 +202,16 @@ the [archive](framework-implementation-slices-archive.md).
 | [**72**](roadmap/slices/slice-72.md) | In progress | Live Capacity Sizing Pass — F and G re-scoped after 64G |
 | [**73**](roadmap/slices/slice-73.md) | Not started | Data-Driven Cognition — after 49 |
 | [**74**](roadmap/slices/slice-74.md) | Not started | World Instances — after 64G, 49, 50, 75 |
-| [**75**](roadmap/slices/slice-75.md) | Not started | Far Simulation — after 64G, 73 |
 | [**76**](roadmap/slices/slice-76.md) | Not started | Cave-Ins — after 64G, 88 |
 | [**77**](roadmap/slices/slice-77.md) | Not started | Explosions — after 64G, 76, 88 |
 | [**78**](roadmap/slices/slice-78.md) | Not started | Comptime Assessment — independent |
 | [**79**](roadmap/slices/slice-79.md) | Not started | Fixed-Step Input Edges, Frame-Time Snapping, And TimeLoop Cap Invariant — independent |
 | [**80**](roadmap/slices/slice-80.md) | Not started | Observer And Optional Player Character — before 75 and 74 bind the observer |
-| [**87**](roadmap/slices/slice-87.md) | Not started | Render Collect By Visible Chunks — after 83, 85, 35's `world_gate` items |
-| [**88**](roadmap/slices/slice-88.md) | In progress | DataSystem, Step Contracts, Pipeline, And Core Kernels Pass — after 87 |
-| [**89**](roadmap/slices/slice-89.md) | Programming landed; five items open as data | Thread-System Batch Follow-Ups And The World Gate Under The Rules — after the core-branch review work (`f4c4844`); five items stay recorded |
+| [**89**](roadmap/slices/slice-89.md) | Programming landed; four items recorded | Thread-System Batch Follow-Ups And The World Gate Under The Rules — after the core-branch review work (`f4c4844`); four items stay recorded |
 
-**Recently settled (archive only):** 85, 86, 90, 84, 83, 82, 81, 37, 48, 47, 45, 40, 39, 41, 32, 8, 18–25E, 26–31, 34, 36 (plus 0–7, 9–17).
+**Recently settled (archive only):** 75, 87, 88, 85, 86, 90, 84, 83, 82, 81, 37, 48, 47, 45, 40, 39, 41, 32, 8, 18–25E, 26–31, 34, 36 (plus 0–7, 9–17).
 
-**Benches:** `.grok/rules/tests-benchmarks.md`. `production-step` (extended by Slice 52C with CPU render prep, a state digest,
+**Benches:** `.cursor/rules/tests-benchmarks.mdc`. `production-step` (extended by Slice 52C with CPU render prep, a state digest,
 and a NaN count) tracks the full fixed step's scaling shape across commits; 66E
 adds the self-hosted perf runner.
 
@@ -226,7 +223,7 @@ residual only); open work grows beside that loop.
 
 | Track | Slices | Focus |
 | --- | --- | --- |
-| **Fully simulated worlds** | **64G** → **73** → **75** → **74** (74 after 50) | Chunk-owned terrain and nav, data-driven cognition, fidelity by distance from the observer, and world instances created, stepped, and destroyed in play. |
+| **Fully simulated worlds** | **64G** → **73** → **74** (74 after 50; 75 landed) | Chunk-owned terrain and nav, data-driven cognition, and world instances created, stepped, and destroyed in play. Fidelity by distance from the observer landed with 75. |
 | **Determinism & threading** | **49** → **50** → **89** → **90** → **52A–52D** → **64A** → **51** → **65A** → **64B** → **64C** → **65B** (65C after 58 and 74; 64D gated) | Seeded sessions, checksum over every world, serial == threaded results, and lane consumers. |
 | **Perf** | **89**, **90**, **72**, **55**, **35**, **70A**, **71B**, **68A** | Batch tuner and world gate, behavior independent of physical capacity, decision cadence, AI/steering math, sprite bandwidth, shared entity tables, static fast paths. |
 | **Release & platform** | **52A** → **52B** → **52C** → **66A**; **52D** after 52A; **66B–66E** gated | Pinned baseline, packaging, CI, crash triage; 52A before games fork, 66A before any build leaves the team. |
@@ -235,7 +232,7 @@ residual only); open work grows beside that loop.
 | **World presentation** | **60** → **69B** / **69C** → **70B** (69D–69F gated) | Camera rig and scene composite, regional weather, time skip, presentation polish. |
 
 - **AI expandability:** Slice 32's arbitration path is a rule in
-  `.grok/rules/simulation.md` (AI and affect).
+  `.cursor/rules/simulation.mdc` (AI and affect).
 - **Component headroom:** 14 of 32 `Component` tags used (`enum(u5)` +
   `ComponentMask = u32`); the VoidLight port projects 10 more and Slice 71A one
   (`ai_post`): **25 of 32** (Table T5).
@@ -277,19 +274,21 @@ roadmap flow (Suggested Order) resumes after the AI branch.
    [83](roadmap/archive/slice-83.md) prep →
    [84](roadmap/archive/slice-84.md) spatial index →
    [89](roadmap/slices/slice-89.md) batch-tuner and world-gate follow-ups (programming
-   landed; five items stay recorded. Its tuner fixes change how every later
-   slice's tuned cases are judged, `.grok/rules/tests-benchmarks.md` § Benchmarks) →
+   landed; the world-gate access-order item closed, four items stay recorded. Its tuner fixes change how every later
+   slice's tuned cases are judged, `.cursor/rules/tests-benchmarks.mdc` § Benchmarks) →
    [90](roadmap/archive/slice-90.md) wake protocol and startup calibration (landed) →
    [86](roadmap/archive/slice-86.md) collision (landed) →
    [85](roadmap/archive/slice-85.md) steering (landed). Reviewed `37b9796..HEAD`:
    pathfinding and collision clean; the full-pool opening window, the sprite-prep
    worker proof, and the unread `final_dir` columns are fixed in the review
    commit, then tile gate
-   ([35](roadmap/slices/slice-35.md)'s `world_gate` items, next) →
-   [87](roadmap/slices/slice-87.md) render prep →
-   [88](roadmap/slices/slice-88.md) DataSystem, contracts, pipeline, kernels →
-   inert rows (75's movement, tiers, and collision) → [75](roadmap/slices/slice-75.md)'s tier mechanics; 87's render
-   backend pass closes the branch (owner 2026-10-16). 89 was added by the owner
+   ([35](roadmap/slices/slice-35.md)'s `world_gate` items, closed: rows stay in
+   store order) →
+   [87](roadmap/archive/slice-87.md) landed (archived; collect, backend, and
+   subsystem; Vulkan `gpu-smoke` passed, other machines are not a gate), then
+   [88](roadmap/archive/slice-88.md) landed (the `production-step` comparison is accepted) →
+   inert rows (75's movement, tiers, and collision, landed) → [75](roadmap/archive/slice-75.md) landed (archived). 73's think interval stays on 73. The render
+   backend pass has landed; it does not wait on the inert-row items. 89 was added by the owner
    2026-10-23 and ordered first 2026-10-24. Items the 64G combined
    review routed here (refs at `e2b9b2c`):
    - Tile gate on main (area D H1): 35 (threaded, `f0adc9a`); row order and chunk grouping: 89.
@@ -298,21 +297,21 @@ roadmap flow (Suggested Order) resumes after the AI branch.
    - Commit-seam order in the demo state (L5): 74.
    - Any create re-resolves every steering row (L10): 85 (landed: the movement-index cache is gone).
    - File splits (L11) and per-system tuner fields: 83 (landed).
-   - Render collect and GPU sync copying (area C): 87.
+   - Render collect and GPU sync copying (area C): 87 (landed).
    - Movement intent order: 85 (landed).
    - World creation and worldgen: measured; its findings are in 74; the world paint's first pick: 89.
    - Collision, whole subsystem: 86.
-   - Render backend pass: 87, last.
+   - Render backend pass: 87 (landed).
 
    Items the 2026-10-16 audits and the 84 chunk-index review routed here
    (tags name findings in that review's local reports). Every
    ref is re-checked right before implementation
-   (`.grok/rules/engine-design.md` § Cost model).
+   (`.cursor/rules/engine-design.mdc` § Cost model).
    - 85 (landed): steering on the shared index (contiguity H1, code H2); the
      vectorized avoidance accumulate, moved from 35 (docs M9); intent order
      (contiguity M3).
-   - 87: visible-chunk source (contiguity H4); sparse tile lists (contiguity
-     M1); submit reads in sort order (contiguity M2).
+   - 87 (landed): visible-chunk source (contiguity H4); sparse tile lists
+     (contiguity M1); submit reads in sort order (contiguity M2).
    - 88: stagger phase stripe by dense index (roadmap verify); DataSystem
      hot-pass data layout (contiguity H5); structural-share
      deferral (docs M7); index and AI scratch sized by AI rows (code M2).
@@ -328,7 +327,7 @@ roadmap flow (Suggested Order) resumes after the AI branch.
      - 86: collision, response, static colliders, destructibles;
      - 85 (landed): steering, movement, particles;
      - 35: tile gate;
-     - 87: render prep, GPU tile sync, world render, and the render backend;
+     - 87 (landed): render prep, GPU tile sync, world render, and the render backend;
      - 88: `DataSystem`, step contracts, pipeline, `src/core` kernels;
      - 75: simulation scope;
      - 89: batch tuner follow-ups, world gate under the data rules;
@@ -349,8 +348,8 @@ roadmap flow (Suggested Order) resumes after the AI branch.
      from `ThreadSystem`, `src/assets`, `src/platform`.
 
    Coverage gaps (docs audit L5): `src/render/camera.zig`,
-   `debug_overlay.zig`, `fps_counter.zig`, and `resources.zig` go to 87's
-   backend pass, and `src/core/logging.zig` to 88's kernels item.
+   `debug_overlay.zig`, `fps_counter.zig`, and `resources.zig` were 87's
+   backend pass (no finding). `src/core/logging.zig` goes to 88's kernels item.
 3. **AI:** cognition, perception, memory, affect, sensory bus and interest
    markers, built on the core branch's final form.
 4. **Remaining layers, when normal roadmap flow resumes after the AI branch:**
@@ -364,18 +363,18 @@ writes the findings into slice checklists or new slice files.
 
 **Core findings** (measured at `5d5a089`; detail in each slice):
 - **High:** spatial index and perception check budget (84, landed); collision
-  broadphase (86, landed); tile gate (35, landed); render collect (87); inert rows (75 for
-  movement, tiers, and collision, recorded when 86 closed; 87 for render collect).
+  broadphase (86, landed); tile gate (35, landed); render collect (87, landed); inert rows (75 for
+  movement, tiers, and collision, recorded when 86 closed; 87's render share landed).
 - **Medium:** destructible resolve (72 D1); structural commands past the
   fixed share (88's deferral; 56, 57, 61, 62, 76, 77 use it).
 - **Already owned:** far-tier freeze (75); GPU per-edit sync (64G measured,
-  `639f55d`; its main-thread copying is 87).
+  `639f55d`; 87 landed the recorded-chunk plan, and the tuner keeps the fill inline).
 
 **AI findings** (derived from code, 2026-10-11; benches to confirm):
 - **Critical:** far AI stops advancing (no thinking outside the halo, dormant
   past 48 chunks or 4 levels; memory and affect freeze), against
-  `engine-design.md` § Target scale. Owned by 75; its tier mechanics land in
-  the core branch.
+  `engine-design.md` § Target scale. Owned by 75; landed and archived.
+  73's think interval stays on 73.
 - **High:**
   - **Per-row gathers on main:** 84 moved the perception, decide, memory, and
     stagger-filter walks to workers; affect's gather is 88's item.
@@ -402,7 +401,7 @@ writes the findings into slice checklists or new slice files.
   not finite-check `last_score` or cap `commitment_remaining`. A non-finite
   `last_score`, or a `commitment_remaining` above
   `max_ai_commitment_max_steps`, is stored and read by arbitration
-  (`.grok/rules/zig-style.md` § Errors and resources). Open when this branch
+  (`.cursor/rules/zig-style.mdc` § Errors and resources). Open when this branch
   starts. `stuck_step_threshold` beside it landed with slice 85.
 
 ## Deferred By Owner
@@ -436,7 +435,9 @@ earlier line or is landed. Tables T1–T6 number versions in this relative
 order.
 
 - **Residual verification (any time):** [33](roadmap/slices/slice-33.md)
-  (visual/`gpu-smoke`), [43](roadmap/slices/slice-43.md) (hardware).
+  (visual/`gpu-smoke`), [43](roadmap/slices/slice-43.md) (hardware). Slice 87's
+  `gpu-smoke` on other machines, when those hosts are reachable; it does not
+  gate later slices.
 - **Capacity sizing:** [72](roadmap/slices/slice-72.md), any time; F and G
   are re-scoped against 64G first. Its open items cross-edit the slices they
   name in the same change.
@@ -454,16 +455,16 @@ order.
 6b. **90** ThreadSystem Wake Protocol And Startup Calibration — landed (archived).
 7. **86** Collision Subsystem Pass — landed (archived), after 83, 84, 89, and 90.
 8. **85** Steering On The Shared Neighbor Index — landed (archived), after 84 and 86.
-8a. **35's `world_gate` items** — next in the core branch, after 85 (the rest of 35 is line 22).
-9. **87** Render Collect By Visible Chunks — after 83, 85, 35's `world_gate` items (core-systems branch).
-9a. **88** DataSystem, Step Contracts, Pipeline, And Core Kernels Pass — after 87's collect items (core-systems branch).
-9b. **Inert rows** (75's movement, tier-scan, and collision items), then **75's tier mechanics** — after 88 (core-systems branch; the rest of 75 is line 14). Collision's share moved from 86.
-9c. **87's render backend pass** — after 9b; closes the core-systems branch.
+8a. **35's `world_gate` items** — closed on `core_systems2` (the rest of 35 is line 22).
+9. **87** Render Collect By Visible Chunks — landed (archived). Vulkan `gpu-smoke` passed; other machines are not a gate.
+9a. **88** DataSystem, Step Contracts, Pipeline, And Core Kernels Pass — landed (archived). The `production-step` comparison is accepted (after 87).
+9b. **Inert rows** (75's movement, tier-scan, and collision items), then **75's tier mechanics** — landed on `core_systems2` after 88 (archived). Collision's share moved from 86.
+9c. **87's render backend pass** — landed with the slice checklist. It does not wait on 9b.
 10. **76** Cave-Ins — after 64G, 88.
 11. **77** Explosions — after 64G, 76, 88.
 12. **49** Session Seed And Determinism Checksum Harness — after 64G.
 13. **73** Data-Driven Cognition — after 49.
-14. **75** Far Simulation — after 64G, 73 (its core-branch items are line 9b).
+14. **75** Far Simulation — landed (archived). Its core-branch items are line 9b.
 15. **74** World Instances — after 64G, 49, 50, 75.
 16. **52A** Release CPU Baseline, Toolchain Pins, Pinned SDL, Committed Shaders.
 17. **52B** Platform Packaging Layouts — after 52A.

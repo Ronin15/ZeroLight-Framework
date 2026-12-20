@@ -3,8 +3,8 @@
 This document describes the implemented fixed-step simulation support in
 `src/game/simulation.zig`. It is a current-code contract for
 `SimulationFrame`, typed transient streams, structural command publication, and
-domain events. Rules: `.grok/rules/simulation.md` and
-`.grok/rules/threading.md`. Roadmap status is in the roadmap (index
+domain events. Rules: `.cursor/rules/simulation.mdc` and
+`.cursor/rules/threading.mdc`. Roadmap status is in the roadmap (index
 `docs/framework-implementation-slices.md`; the planned merged `stage_order` is
 Table T4 in `docs/roadmap/tracks/voidlight-port.md`).
 
@@ -69,20 +69,17 @@ a threaded pass under its own tuner, which may keep it inline below its gate:
 1. `dig_world_edit`: the dig's world edit and the step's stimuli (deferred
    impacts promoted, the dig, at most one player footstep).
 2. `scope_advance_and_ai_gather`: the **scope pass** advances the stagger clock
-   and gathers the unstaggered cognition halo on workers. Chunk columns come
+   and gathers every AI row on workers. Chunk columns come
    later, from `chunk_derive`.
-3. `spatial_index_build`: the shared **spatial index** of the halo at the
+3. `spatial_index_build`: the shared **spatial index** of every AI row at the
    previous step's positions and levels (carried); bucket, sort, and link run
    on workers (`docs/architecture.md`).
-4. `ai_cognition_order`: the **think set**, the indexed rows on this step's
-   stagger phase plus `always_active` (every row with no cognition region), in
-   the index's cell-major order, compacted on workers over cell-major
-   positions. Rows sharing a cell are adjacent in every later think-set stage;
-   results never depend on that order.
-   A row's stagger phase is set at movement-body append
-   (`dense_index % cognition_stagger_n`); `setSimulationMetadata` keeps it,
-   and takes the level from the `world_level` row, unless the write names
-   them (`simulation_scope.zig` `EntitySimulationMetadata`).
+4. `ai_cognition_order`: the **think set**. `mergeThinkSet` emits the due
+   groups only: the always-active group, plus each band's residues that are
+   due this step. One live run is copied. Two or more compare cell prefixes
+   and stay scalar. `packThinkSpan` follows that merge. Rows that share a
+   cell stay adjacent. The phase a row thinks on, and the packed prefix, are
+   in [architecture.md](architecture.md) § Tiers and scope.
 5. `perception_update` (`PerceptionSystem`): think-set observers against the
    index (range, FOV, line of sight), writing sensed state to `PerceptionStore`;
    the gather and the compute run on workers. Carries positions and levels.
@@ -91,13 +88,19 @@ a threaded pass under its own tuner, which may keep it inline below its gate:
    order. Workers translate think rows to memory and perception rows; main
    marks each member in a hierarchical row bitmap; workers order the members
    over the touched row words; workers decay; main refreshes from this step's
-   perception events; workers track still-visible targets, reading each row's
-   carried perception row. A row demoted out of the halo is not gathered, so
-   its memory freezes and resumes cleanly on resync.
+   perception events; workers track still-visible targets. The visibility
+   pass streams the shared think prefix (perception and memory at the same
+   index) when the member rows are that prefix; a gapped set uses the memory
+   row for both. The ring scan stays scalar. A row that is not due this step
+   is gathered again on its cadence. Leaving the near bands does not freeze it
+   (`.cursor/rules/engine-design.mdc` § Cost model).
 7. `affect_update` (`AffectSystem`): appraises this step's perception and
    memory state (each optional per row) and the agent's `ai_behavior` (carried)
-   into four drives decayed toward per-entity baselines. Its gather runs on
-   main ([Slice 88](roadmap/slices/slice-88.md)); the compute runs on workers.
+   into four drives decayed toward per-entity baselines. The gather is a
+   windowed worker job (`gatherAffectJob`): each range writes its own window,
+   `kept` is a running skip so the job stays scalar, and `compactRowWindows` merges in
+   range order. The serial path is that job inline. The compute runs on
+   workers.
 8. `ai_decide` (`AiSystem`): gather, separation and cohere, and intent emission,
    each on workers. Carries positions, levels, and interest markers.
 9. `path_goal_resolve` → `steering_update` → `pathfinding_update` →
@@ -106,35 +109,35 @@ a threaded pass under its own tuner, which may keep it inline below its gate:
    frame-delayed pathfinding, movement intents in movement-row order, and
    movement.
 10. The late-stage pose order below, then `chunk_derive` → `action_react` →
-    `tier_policy`. The **simulation-LOD tier policy** assigns each entity a
-    cognition/locomotion/kinematic/dormant tier by cube distance and emits
-    deferred `set_simulation_tier` commands at the commit seam (the Target
-    Model keeps `dormant` for inert things only).
+    `tier_policy`. The **simulation-LOD tier policy** assigns
+    `cognition`, `locomotion`, `kinematic`, or `lowest` from the fixed-step
+    view and emits deferred `set_simulation_tier` commands at the commit seam.
+    Distance does not write `dormant` (`.cursor/rules/simulation.mdc` § Scope and tiers).
 
 Collision broadphase keeps its own sweep-and-prune structure rather than
 consuming the spatial index (see `docs/architecture.md`).
 
-**Sim-view rule (Slice 49).** Every scope band (cognition halo, tier policy,
-and later coast/spawn bands) derives from the fixed-step
-`SimulationPipelineUpdateContext.sim_view` rect: the scope pass uses
-`WorldSystem.cognitionRegionForWorldRect(sim_view, sim_view_overscan_chunks,
-cognition_halo_chunks)` and the tier policy (and any later scope-band reader)
-uses the pipeline's `simViewRegion(context)`. `GameDemoState.simViewRect()` is
-the only sim-view source (`camera_current`, the camera computed at the end of
-the previous step). No simulation path reads `WorldSystem.visibleChunkRegion()`
-— that window is set by `render` from the interpolated camera for draw culling
-only. `sim_view` is required (a non-optional `Rect`), so no caller can silently
-skip scope gating. Only a world with no chunks yields no region, which keeps the
-full-active fallback (no halo, no stagger filter, no tier changes); pipeline tests
-pass a full-world-extent rect, and a test whose subject is the whole population
-thinking in one step on a chunked world marks it `always_active`.
+**Sim view.** Bands derive from the fixed-step
+`SimulationPipelineUpdateContext.sim_view` rect
+(`.cursor/rules/simulation.mdc` § Scope and tiers). The tier policy uses
+`simViewRegion(context)`. `GameDemoState.simViewRect()` is the only sim-view
+source (`camera_current`, the camera computed at the end of the previous
+step). No simulation path reads `WorldSystem.visibleChunkRegion()` — that
+window is set by `render` from the interpolated camera for draw culling
+only. `sim_view` is required (a non-optional `Rect`). A world with no chunks
+has no region and assigns `lowest`; cadence still applies. A test whose
+subject is the whole population thinking in one step marks the rows
+always-active, or puts every agent in the nearest band.
 
 Late-stage pose order (after movement integrate):
 
 1. `collision_scope_gather` → `collision_detect` → `collision_respond`
 2. `bounds_and_tile_gate` (world bounds clamp + solid-tile gate)
 3. `plane_traversal` (ramp follow / one-level fall): `PlaneEntrySystem` gathers
-   and classifies the step's NPC cell entries on workers into windows reserved at
+   movement rows and the mirrored collision-bounds columns on workers (the
+   center is the collision box; the player is a separate entry on that same
+   center, and is not an entry without a body or bounds;
+   [architecture.md](architecture.md) § Controllers) into windows reserved at
    init and at the population seam (a shortfall grows on main before dispatch,
    counted in `plane_entry_windows_grown`); the reserve decides every traversal in
    commit order, O(1) per entry, and reserves the carves' write scratch (a carve
@@ -355,7 +358,7 @@ Current event stages are:
 - `domain_reaction`
 
 Events carry stable IDs, enum tags, and small value payloads only
-(`.grok/rules/simulation.md`).
+(`.cursor/rules/simulation.mdc`).
 
 World tile and obstacle events carry compact level/cell regions plus old/new
 tile and obstacle flags. They wake explicit reaction points such as pathfinding
@@ -391,7 +394,7 @@ or perception/memory/affect state — belong in component columns or transient
 range streams; only state transitions (such as acquiring or losing a target,
 or a drive crossing a threshold) become events. This keeps the event stream
 bounded and the per-frame data path allocation-free. Emission order rules are
-in `.grok/rules/threading.md`.
+in `.cursor/rules/threading.mdc`.
 
 ## Structural Commands
 
@@ -417,14 +420,28 @@ Commit behavior:
 - After publication the state calls `SimulationPipeline.syncPopulationCapacity`
   (main thread, outside `stage_order`). It is an O(1) compare of committed row
   counts against tracked logical capacities, and on growth a geometric
-  (`rows + rows/2 + 16`, hot-store aligned) re-reserve of every
-  population-sized pipeline capacity, frame stream, the event bound, and the
-  pathfinding elastic pools. It is the only population growth point. Each frame
-  stream reserves the range count its writers can produce at the tracked
-  population: `navigation_intents` the `ai_decide` ranges, `intents` and
-  `path_requests` steering's avoidance ranges (`steeringStreamRangeCount`), and
+  (`rows + rows/2 + 16`, hot-store aligned) re-reserve of each capacity that
+  grew. It is the only population growth point. `movement_body_capacity`
+  tracks `PopulationRowCounts.population` (the max of bodies, steering, AI,
+  and bounds), or the configured floor when that is higher. It sizes the
+  scope movement lists, collision, plane-entry windows,
+  structural commands, and the contact streams. It does not size the neighbor
+  index or the per-AI scratch. `navigation_intent_capacity` starts at the
+  committed AI rows and grows from those rows. It sizes `navigation_intents`,
+  the neighbor index, the AI, perception, and affect scratch, and the
+  AI-memory think side. `memory_scratch_capacity` starts at the memory rows
+  and grows from those rows. It sizes the AI-memory memory side.
+  `steering_stream_capacity` sizes `intents` and `path_requests`.
+  `pack_scratch_capacity` follows the max of AI, perception, memory, and
+  affect rows. Event shares and the pathfinding elastic pools grow on their
+  own counts. Each frame
+  stream reserves the range count its writers can produce at its tracked
+  capacity: `navigation_intents` the `ai_decide` ranges at
+  `navigation_intent_capacity`, `intents` and
+  `path_requests` steering's avoidance ranges (`steeringStreamRangeCount`) at
+  `steering_stream_capacity`, and
   `structural_commands` the tier-policy ranges, one destructible range, and one
-  per `structural_headroom` event. The
+  per `structural_headroom` event, at the body cap. The
   contact-dependent capacities (`frame.contacts`, `frame.collision_triggers`, the
   collision-response intents, band order, trigger pairs, observer contacts, and
   gather-range staging) are reserved in
@@ -517,7 +534,7 @@ Tests for this module prove the stream contracts directly:
 - structural command commits publish events only after successful `DataSystem`
   mutation;
 - no test-only payload tags or fake stages in production contracts
-  (`.grok/rules/tests-benchmarks.md`).
+  (`.cursor/rules/tests-benchmarks.mdc`).
 
 The pipeline's threaded-profile tests pin every stage tuner through a comptime
 walk of `SimulationPipeline`'s fields (`pinPipelineThreadedProfiles`): a tuner

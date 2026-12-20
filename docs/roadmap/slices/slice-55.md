@@ -1,6 +1,6 @@
 ## Slice 55: Cognition Think-Interval Coasting (Decision LOD)
 
-> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 73](slice-73.md) · Before: [Slice 75](slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md) · [Emergent AI](../tracks/emergent-ai.md)
+> [Roadmap index](../../framework-implementation-slices.md) · Depends on: [Slice 73](slice-73.md) · Before: [Slice 75](../archive/slice-75.md) · Track: [VoidLight port](../tracks/voidlight-port.md) · [Emergent AI](../tracks/emergent-ai.md)
 
 **Status: not started.**
 
@@ -21,11 +21,12 @@ Slice 75's distance bands are another.
   movement-body append (`src/game/simulation_scope.zig`); the tier and LOD
   distance helpers live there too.
 - `SimulationScopeSystem` (`src/game/systems/simulation_scope.zig`) gathers
-  the unstaggered halo (`gatherAiPopulations`, `systems/simulation_scope.zig:287`, one tuned stage
+  every AI row (`gatherAiPopulations`, `systems/simulation_scope.zig:1696`, one tuned stage
   under `ai_gather_tuner` that runs inline below the tuner's gate, per-range
-  padded `SlotList(GatherTally)` tallies `:123`, range-ordered window
-  compaction); `compactCognition` picks the
-  staggered think set from the index built over it (`ai_cognition_order`).
+  padded `SlotList(GatherTally)` tallies `:204`, range-ordered window
+  compaction); `mergeThinkSet` (`:1740`) emits the due groups of that
+  population as the think set (`ai_cognition_order`). Distance sets each
+  agent's band cadence (Slice 75, landed).
 - `simViewRegion(context)` in `src/game/simulation_pipeline.zig` is the one
   scope-band source; `stageTierPolicy` already reads it.
 - Coasting already happens off-phase: an agent with no `NavigationIntent` is
@@ -63,14 +64,15 @@ Slice 75's distance bands are another.
   exemption in Slice 49's determinism contract).
 - Fixed power-of-two intervals and a fixed distance band, never scaled to
   population, world size, or cost; coasting only removes work, so there is
-  no cap or deferral (`.grok/rules/budgets-capacities.md`).
+  no cap or deferral (`.cursor/rules/budgets-capacities.mdc`).
 - The decide set never depends on the render window
-  (`.grok/rules/simulation.md` § Scope and tiers).
+  (`.cursor/rules/simulation.mdc` § Scope and tiers).
 - Decide-set gather as a tuned stage with its own tuner, inline below the
-  gate, range-ordered merge (`.grok/rules/threading.md` § Building a stage).
+  gate, range-ordered merge (`.cursor/rules/threading.mdc` § Building a stage).
 - Provides: idle coasting as one input to 73's per-agent think interval
   (75's distance bands are another); the decide set that Slice 68A's shared
-  table is walked by. 75 replaces the halo bound on the think set.
+  table is walked by. 75 landed: the think set is the due groups of the
+  whole AI population.
 - VoidLight reference: `WanderBehavior` throttles idle movement with urgent
   checks bypassing it; ported as fixed step intervals with a stateless
   phase, not per-entity timers or a thread-local query cache.
@@ -113,5 +115,5 @@ Slice 75's distance bands are another.
 - [ ] `ai-idle-coast` decides the analytic fraction of think rows, and its
       per-step cost tracks decided rows at three population sizes against
       `ai-idle-stagger`; `ai` is unchanged
-      (`.grok/rules/tests-benchmarks.md`).
+      (`.cursor/rules/tests-benchmarks.mdc`).
 - [ ] `zig build verify` passes.

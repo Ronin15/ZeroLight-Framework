@@ -29,22 +29,121 @@ pub fn hotStoreCapacity(min_len: usize) usize {
     return std.mem.alignForwardAnyAlign(usize, min_len, movement_range_alignment_items);
 }
 
-/// Committed row counts of the component stores whose pipeline scratch, event
-/// shares, and pathfinding pools are population-sized. Read by the pipeline's
-/// population growth seam (`SimulationPipeline.syncPopulationCapacity`).
+/// No linked component row. A live dense index is below this.
+pub const no_component_row: u32 = std.math.maxInt(u32);
+
+/// Grows `image` geometrically to at least `count` and sets its length. Returns whether
+/// the capacity grew. A failed ensure leaves the image as it was.
+pub fn ensureGeometricImage(comptime Row: type, image: *std.MultiArrayList(Row), allocator: std.mem.Allocator, count: usize) !bool {
+    if (image.capacity >= count) {
+        image.len = count;
+        return false;
+    }
+    var cap: usize = if (image.capacity == 0) count else image.capacity;
+    while (cap < count) {
+        const doubled = std.math.mul(usize, cap, 2) catch count;
+        cap = if (doubled < count) count else doubled;
+    }
+    const before = image.capacity;
+    try image.ensureTotalCapacity(allocator, hotStoreCapacity(cap));
+    image.len = count;
+    return image.capacity > before;
+}
+
+/// Sets `image` capacity to `rows.capacity` when `image` is smaller.
+/// A failed `setCapacity` leaves `image` unchanged.
+pub fn matchImageCapacity(
+    comptime Row: type,
+    image: *std.MultiArrayList(Row),
+    rows: *const std.MultiArrayList(Row),
+    allocator: std.mem.Allocator,
+) !void {
+    const target = rows.capacity;
+    if (image.capacity >= target) return;
+    try image.setCapacity(allocator, target);
+}
+
+/// `u32` row index widened to a slice index. The store's growth seam rejects a longer list.
+pub fn u32Index(items: []const u32, index: usize) usize {
+    return @intCast(items[index]);
+}
+
+/// One pass per column over `[start, end)`: `dest[i] = src[sourceAt(sources, i)]`.
+/// Each column is sliced once.
+pub fn copyPermutedColumns(
+    comptime Row: type,
+    dest_list: *std.MultiArrayList(Row),
+    src_list: *const std.MultiArrayList(Row),
+    start: usize,
+    end: usize,
+    sources: anytype,
+    comptime sourceAt: fn (@TypeOf(sources), usize) usize,
+) void {
+    const dest = dest_list.slice();
+    const src = src_list.slice();
+    inline for (@typeInfo(Row).@"struct".field_names) |name| {
+        const d = dest.items(@field(std.MultiArrayList(Row).Field, name));
+        const s = src.items(@field(std.MultiArrayList(Row).Field, name));
+        for (start..end) |i| d[i] = s[sourceAt(sources, i)];
+    }
+}
+
+/// One pass per column over `[start, end)`: `dest[i] = src[i]`.
+pub fn copyColumnRange(
+    comptime Row: type,
+    dest_list: *std.MultiArrayList(Row),
+    src_list: *const std.MultiArrayList(Row),
+    start: usize,
+    end: usize,
+) void {
+    const dest = dest_list.slice();
+    const src = src_list.slice();
+    inline for (@typeInfo(Row).@"struct".field_names) |name| {
+        const d = dest.items(@field(std.MultiArrayList(Row).Field, name));
+        const s = src.items(@field(std.MultiArrayList(Row).Field, name));
+        for (start..end) |i| d[i] = s[i];
+    }
+}
+
+/// One pass per column over pair range `[start, end)`: `column[destAt(j)] = column[srcAt(j)]`.
+/// Dest and source indices are disjoint, so the read stays ahead of the write.
+pub fn scatterColumns(
+    comptime Row: type,
+    rows: *std.MultiArrayList(Row),
+    start: usize,
+    end: usize,
+    dest: anytype,
+    src: anytype,
+    comptime destAt: fn (@TypeOf(dest), usize) usize,
+    comptime srcAt: fn (@TypeOf(src), usize) usize,
+) void {
+    const cols = rows.slice();
+    inline for (@typeInfo(Row).@"struct".field_names) |name| {
+        const column = cols.items(@field(std.MultiArrayList(Row).Field, name));
+        for (start..end) |j| column[destAt(dest, j)] = column[srcAt(src, j)];
+    }
+}
+
+/// Committed row counts read by `SimulationPipeline.syncPopulationCapacity`.
 pub const PopulationRowCounts = struct {
     movement_bodies: usize,
     steering_agents: usize,
     ai_agents: usize,
     collision_bounds: usize,
     ai_perceptions: usize,
+    ai_memories: usize,
     ai_affects: usize,
 
-    /// Rows of every store whose pipeline scratch is sized by `movement_body_capacity`.
-    /// DataSystem enforces no component dependency (`setSteeringAgent`/`setAiAgent`/
-    /// `setCollisionBounds` attach independently), so this is the max, not one store.
+    /// Body cap: the max of bodies, steering, AI, and bounds. Those components
+    /// attach independently. Sizes scope movement lists, collision, plane entry,
+    /// and structural commands. Not the neighbor index or the per-AI scratch.
     pub fn population(self: PopulationRowCounts) usize {
         return @max(@max(self.movement_bodies, self.steering_agents), @max(self.ai_agents, self.collision_bounds));
+    }
+
+    /// Think-pack count: the max of AI, perception, memory, and affect rows. Not the body cap.
+    pub fn packScratchRows(self: PopulationRowCounts) usize {
+        return @max(@max(self.ai_agents, self.ai_perceptions), @max(self.ai_memories, self.ai_affects));
     }
 };
 
@@ -75,6 +174,12 @@ pub const EntityId = struct {
         return self.index == other.index and self.generation == other.generation;
     }
 };
+
+/// A retired slot stores this. `maxInt(u32)` means the next occupant would alias an earlier cycle.
+pub fn retiredSlotGeneration(generation: u32) u32 {
+    if (generation == std.math.maxInt(u32)) return generation;
+    return generation + 1;
+}
 
 pub const Component = enum(u5) {
     movement_body,
@@ -172,6 +277,10 @@ pub const MovementBodySlice = struct {
     has_collision_bounds: []const bool,
     /// Whether the entity carries an `AiAgent`; read-only here.
     has_ai_agent: []const bool,
+    /// Mirror of `world_level` presence, written only at the commit seam; read-only here.
+    has_world_level: []const bool,
+    /// Rows `[0, advancing)` are this step's movement items. The suffix is at rest.
+    advancing: usize,
 };
 
 pub const ConstMovementBodySlice = struct {
@@ -195,6 +304,10 @@ pub const ConstMovementBodySlice = struct {
     has_collision_bounds: []const bool,
     /// Whether the entity carries an `AiAgent`; read-only here.
     has_ai_agent: []const bool,
+    /// Mirror of `world_level` presence, written only at the commit seam; read-only here.
+    has_world_level: []const bool,
+    /// Rows `[0, advancing)` are this step's movement items. The suffix is at rest.
+    advancing: usize,
 };
 
 /// Dense simulation-scope columns in lockstep with the movement store rows
@@ -214,6 +327,8 @@ pub const ScopeColumnsSlice = struct {
     level: []const u16,
     stagger_phase: []const u8,
     always_active: []const bool,
+    /// Rows `[0, advancing)` are this step's movement items. The suffix is at rest.
+    advancing: usize,
 };
 
 pub const ConstScopeColumnsSlice = struct {
@@ -224,15 +339,12 @@ pub const ConstScopeColumnsSlice = struct {
     level: []const u16,
     stagger_phase: []const u8,
     always_active: []const bool,
+    /// Rows `[0, advancing)` are this step's movement items. The suffix is at rest.
+    advancing: usize,
 };
 
 pub const FacingData = struct {
     direction: Facing = .down,
-};
-
-pub const ConstFacingSlice = struct {
-    entities: []const EntityId,
-    directions: []const Facing,
 };
 
 /// Data-only primitive visual component. Render order and colors live here, but
@@ -291,22 +403,6 @@ pub const BodyLevelFaction = struct {
     faction: ?Faction = null,
 };
 
-/// Primitive-visual and optional facing/asset indices for one movement-body row.
-/// Returned only when the entity carries a drawable primitive visual.
-pub const RenderCollectIndices = struct {
-    visual_index: usize,
-    asset_ref_index: ?usize = null,
-    facing_index: ?usize = null,
-};
-
-/// Dense movement + primitive-visual row indices from a single entity slot resolve, so
-/// the plane-entry gather does one lookup, not a separate movement and visual lookup per
-/// entity.
-pub const MovementVisualDenseIndices = struct {
-    movement: usize,
-    visual: usize,
-};
-
 /// Dense movement + steering-agent row indices from a single entity slot resolve.
 /// Used by steering intent selection so the hot path does one lookup, not two.
 pub const MovementSteeringDenseIndices = struct {
@@ -330,6 +426,8 @@ pub const ConstCollisionBoundsSlice = struct {
     offset_y: ConstHotF32Slice,
     size_x: ConstHotF32Slice,
     size_y: ConstHotF32Slice,
+    movement_row: []const u32,
+    tier: []const SimulationTier,
 };
 
 pub const CollisionResponseMode = enum {
@@ -410,6 +508,22 @@ pub const ConstAiAgentSlice = struct {
     sticky_bonus: ConstHotF32Slice,
     commitment_remaining: []const u16,
     last_score: ConstHotF32Slice,
+    movement_row: []const u32,
+    perception_row: []const u32,
+    memory_row: []const u32,
+    affect_row: []const u32,
+    faction: []const Faction,
+    has_faction: []const bool,
+    level: []const u16,
+    chunk_x: []const i32,
+    chunk_y: []const i32,
+    tier: []const SimulationTier,
+    stagger_phase: []const u8,
+    always_active: []const bool,
+    previous_x: ConstHotF32Slice,
+    previous_y: ConstHotF32Slice,
+    velocity_x: ConstHotF32Slice,
+    velocity_y: ConstHotF32Slice,
 };
 
 /// Mutable hot-column view for arbitration's per-step sticky-selection

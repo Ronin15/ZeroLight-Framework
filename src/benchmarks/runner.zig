@@ -18,6 +18,7 @@ const pathfinding_connectivity = @import("pathfinding/connectivity.zig");
 const pathfinding_negative = @import("pathfinding/negative.zig");
 const pathfinding_requests = @import("pathfinding/requests.zig");
 const pathfinding_routes = @import("pathfinding/routes.zig");
+const far_sim = @import("far_sim.zig");
 const perception = @import("perception.zig");
 const plane_traversal = @import("plane_traversal.zig");
 const production_step = @import("production_step.zig");
@@ -40,10 +41,10 @@ const benchmark_groups = [_]suite.BenchmarkGroup{
     movement.apply_intents_sorted_group,
     particles.group,
     ai.group,
-    ai.cell_ordered_group,
     ai_memory.group,
     ai_memory.shuffled_group,
     ai_memory.sparse_group,
+    ai_memory.perception_shuffled_group,
     affect.group,
     affect.shuffled_group,
     collision.group,
@@ -115,8 +116,11 @@ const benchmark_groups = [_]suite.BenchmarkGroup{
     render_game_prep.offview_group,
     sparse_window.frame_group,
     sparse_window.pan_group,
+    sparse_window.pan_interleaved_group,
+    sparse_window.pan_churned_group,
     sparse_window.add_group,
     scope.cognition_group,
+    far_sim.group,
     plane_traversal.group,
     plane_traversal.falls_group,
     plane_traversal.dense_falls_group,
@@ -127,7 +131,6 @@ const benchmark_groups = [_]suite.BenchmarkGroup{
     perception.group,
     perception.los_dense_group,
     perception.scattered_dense_index_group,
-    perception.cell_ordered_group,
     perception.crowd_group,
     steering.group,
     steering.shuffled_group,

@@ -165,6 +165,11 @@ fn runCaseWithConfig(
         allocator.destroy(fixture);
     }
 
+    // Capacity follows the visible window. Collect uses the whole world; the
+    // sparse emit uses the camera. Read each after its window is set.
+    try setBenchCollectChunkVisibility(fixture);
+    fixture.dynamic_record_capacity = render_prep.dynamicRecordCapacity(fixture.gameplayScene());
+    try setBenchSparseEmitChunkVisibility(fixture);
     const command_capacity = fixture.world.reserveRenderRecords() + fixture.dynamic_record_capacity;
     const vertex_capacity = command_capacity * 6;
 
@@ -405,10 +410,8 @@ fn emitPreparedDrawSpan(
     span: render_prep.DynamicDepthRange,
     fallback_texture: sprite_batch.TextureId,
 ) !void {
-    const sorted_indices = prep.sort_indices.items;
-    const records = prep.records.items;
-    for (sorted_indices[span.start..span.end]) |record_index| {
-        try emitPreparedDraw(batch, records[record_index].draw, fallback_texture);
+    for (prep.records.items[span.start..span.end]) |record| {
+        try emitPreparedDraw(batch, record.draw, fallback_texture);
     }
 }
 
@@ -828,9 +831,15 @@ fn runOffviewCase(allocator: std.mem.Allocator, io: std.Io, options: suite.Optio
     var stats = accumulator.finish();
     stats.output_count = fixture.scene_prep.records.items.len;
     stats.sample_count = offview_visible_rows;
+    const scene = fixture.scene();
+    const record_capacity = render_prep.dynamicRecordCapacity(scene);
+    const command_capacity = render_prep.spriteCommandCapacity(scene);
+    const particle_count = fixture.particles.activeCount();
+    std.debug.assert(record_capacity == offview_visible_rows + 1 + particle_count);
+    std.debug.assert(command_capacity == fixture.world.reserveRenderRecords() + offview_visible_rows + 1 + particle_count + @import("../render/renderer.zig").Renderer.k_stacked_state_ui_headroom);
     stats.render_capacities = .{
-        .record_capacity = render_prep.dynamicRecordCapacity(fixture.scene()),
-        .command_capacity = render_prep.spriteCommandCapacity(fixture.scene()),
+        .record_capacity = record_capacity,
+        .command_capacity = command_capacity,
     };
     return stats;
 }
